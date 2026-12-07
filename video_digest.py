@@ -616,9 +616,9 @@ def compute_dynamic_ocr_max_windows(content_duration: float) -> int:
 
 
 def compute_dynamic_chapter_count(content_duration: float) -> int:
-    """按有效时长平方根平滑计算长视频章节数（4 ~ 24 章）。"""
+    """按有效时长平方根平滑计算长视频章节数（4 ~ 24 章），提升 4×4 接触表格位利用率。"""
     dur = max(1.0, float(content_duration))
-    return int(max(4, min(24, round(math.sqrt(dur / 28.0)))))
+    return int(max(4, min(24, round(math.sqrt(dur / 14.0)))))
 
 
 def resolve_effective_mode(
@@ -4037,6 +4037,134 @@ def build_shot_overview_sheet(
     return fname if saved is not None else None
 
 
+def _compute_macro_scene_shifts(metrics: Sequence[FrameMetric], half_win_sec: float) -> np.ndarray:
+    """
+    基于前缀和在 O(N) 时间内计算每个采样点前后各 half_win_sec 秒的跨窗口场景阶跃度。
+    用于在高密度快剪 vlog 中区分「同店内部快切」与「换店/换场景突变」。
+    """
+    n = len(metrics)
+    shifts = np.zeros(n, dtype=np.float32)
+    if n < 6:
+        return shifts
+
+    times = np.array([float(m.timestamp) for m in metrics], dtype=np.float64)
+    # 1) 颜色直方图滑窗均值 L1 距离（HSV 分布对色温/灯光/室内外换店极敏感）
+    has_hist = all(m.hist is not None and m.hist.size == metrics[0].hist.size for m in metrics)
+    if has_hist:
+        h_mat = np.stack([m.hist.reshape(-1).astype(np.float32, copy=False) for m in metrics], axis=0)
+        h_csum = np.vstack([np.zeros((1, h_mat.shape[1]), dtype=np.float64), np.cumsum(h_mat, axis=0, dtype=np.float64)])
+    else:
+        h_csum = None
+
+    # 2) 64x36 灰度缩略图滑窗均值差（捕捉构图/明暗环境切换）
+    has_thumb = all(m.thumb_gray is not None and m.thumb_gray.shape == metrics[0].thumb_gray.shape for m in metrics)
+    if has_thumb:
+        t_mat = np.stack([m.thumb_gray.reshape(-1).astype(np.float32, copy=False) for m in metrics], axis=0) / 255.0
+        t_csum = np.vstack([np.zeros((1, t_mat.shape[1]), dtype=np.float64), np.cumsum(t_mat, axis=0, dtype=np.float64)])
+    else:
+        t_csum = None
+
+    left_idx = np.searchsorted(times, times - half_win_sec, side="left")
+    right_idx = np.searchsorted(times, times + half_win_sec, side="right")
+
+    for i in range(1, n - 1):
+        li = int(left_idx[i])
+        ri = int(right_idx[i])
+        lc = i - li
+        rc = ri - i
+        if lc < 2 or rc < 2:
+            continue
+        score = 0.0
+        if h_csum is not None:
+            hl = (h_csum[i] - h_csum[li]) / float(lc)
+            hr = (h_csum[ri] - h_csum[i]) / float(rc)
+            sl = float(hl.sum()) + 1e-8
+            sr = float(hr.sum()) + 1e-8
+            hl_n = hl / sl
+            hr_n = hr / sr
+            hist_l1 = 0.5 * float(np.abs(hl_n - hr_n).sum())
+            score += 0.72 * hist_l1
+        if t_csum is not None:
+            tl = (t_csum[i] - t_csum[li]) / float(lc)
+            tr = (t_csum[ri] - t_csum[i]) / float(rc)
+            thumb_l1 = float(np.abs(tl - tr).mean())
+            score += 0.28 * min(1.0, thumb_l1 * 2.5)
+        shifts[i] = float(score)
+    return shifts
+
+
+def _pick_chapter_rep_metric(
+    win_m: Sequence[FrameMetric],
+    is_last_chapter: bool = False,
+) -> FrameMetric:
+    """
+    为章节挑选最具代表性的清晰实拍帧：
+    - 避开模糊帧与纯黑/纯白帧；
+    - 最后一章若足够长，优先避开末尾片尾演职员表 / BGM 歌单屏；
+    - 对暗底高锐度（典型片尾字幕/歌单屏）帧做降权。
+    """
+    if len(win_m) <= 1:
+        return win_m[0]
+    cs = float(win_m[0].timestamp)
+    ce = float(win_m[-1].timestamp)
+    dur = max(0.0, ce - cs)
+    pool = list(win_m)
+
+    # 最后一章优先排除末尾片尾区间（至少 6s 或 6% 章长）
+    if is_last_chapter and dur >= 25.0:
+        tail_guard = min(dur * 0.20, max(6.0, dur * 0.06))
+        trimmed = [m for m in pool if m.timestamp <= ce - tail_guard]
+        if len(trimmed) >= 2:
+            pool = trimmed
+
+    sharp_only = [m for m in pool if not m.is_blur]
+    if sharp_only:
+        pool = sharp_only
+
+    non_blank = [
+        m for m in pool
+        if (
+            (22.0 < float(np.mean(m.small_gray)) < 236.0 or float(np.std(m.small_gray)) >= 22.0)
+            if m.small_gray is not None
+            else (22.0 < m.mean_gray < 236.0 or m.std_gray >= 22.0)
+        )
+    ]
+    if non_blank:
+        pool = non_blank
+
+    # 若存在正常曝光帧，优先排除高暗占比（常见于黑底白字歌单/片尾卡）
+    well_lit = [m for m in pool if m.dark_ratio < 0.55 and m.white_ratio < 0.72]
+    if well_lit:
+        pool = well_lit
+
+    sharp_vals = np.array([max(0.0, float(m.sharpness)) for m in pool], dtype=np.float64)
+    p90 = float(np.percentile(sharp_vals, 90)) if sharp_vals.size >= 3 else float(sharp_vals.max() or 1.0)
+    denom = max(1e-6, p90)
+    mid = 0.5 * (cs + ce)
+    half = max(1e-6, 0.5 * dur)
+
+    def _rep_score(m: FrameMetric) -> float:
+        # 锐度封顶抑制，避免满屏小字歌单因极端拉普拉斯方差碾压实拍画面
+        s_norm = min(1.25, max(0.0, float(m.sharpness)) / denom)
+        # 轻微偏向章节中前/中段，避免紧贴切镜边界
+        pos_dist = abs(float(m.timestamp) - mid) / half
+        center_bonus = 1.0 - 0.14 * min(1.0, pos_dist)
+        dark_pen = 0.55 if m.dark_ratio >= 0.42 else 1.0
+        contrast_bonus = 1.0 + 0.08 * min(1.0, max(0.0, (m.std_gray - 25.0) / 50.0))
+        return s_norm * center_bonus * dark_pen * contrast_bonus
+
+    return max(pool, key=_rep_score)
+
+
+def _is_inside_cue(t: float, cues: Sequence[SubtitleCue], margin: float = 0.16) -> bool:
+    for c in cues:
+        if c.start + margin < t < c.end - margin:
+            return True
+        if c.start > t:
+            break
+    return False
+
+
 def segment_video_chapters(
     metrics: Sequence[FrameMetric],
     cues: Sequence[SubtitleCue],
@@ -4045,8 +4173,9 @@ def segment_video_chapters(
     target_chapters: Optional[int] = None,
 ) -> List[ChapterInfo]:
     """
-    结合视觉转场（硬切/软转场）+ 音频 VAD 静音停顿 + 字幕句间停顿，
-    将中长视频平滑切分为若干语义完整的自然章节（4 ~ 24 章）。
+    结合跨窗口场景色温/环境突变（macro_scene_shift）+ 视觉转场（硬切/软转场）
+    + 音频 VAD 静音停顿 + 字幕句间停顿（并惩罚句内切割），
+    将中长视频平滑切分为语义更完整的自然章节（4 ~ 24 章）。
     """
     if not metrics:
         return []
@@ -4059,35 +4188,96 @@ def segment_video_chapters(
     else:
         n_chap = max(2, min(n_chap, max(2, len(metrics) // 3)))
 
+    step_t = span / float(n_chap)
+    # 计算跨窗口长程场景突变：窗口随单章时长自适应（4s ~ 22s）
+    half_win = max(4.0, min(22.0, step_t * 0.14))
+    macro_shifts = _compute_macro_scene_shifts(metrics, half_win_sec=half_win)
+    nonzero_shifts = macro_shifts[macro_shifts > 1e-4]
+    shift_med = float(np.median(nonzero_shifts)) if nonzero_shifts.size >= 4 else 0.0
+    shift_p90 = float(np.percentile(nonzero_shifts, 90)) if nonzero_shifts.size >= 4 else 1.0
+    shift_scale = max(0.05, shift_p90 - shift_med)
+
+    sorted_cues = sorted(cues, key=lambda c: c.start) if cues else []
+    silence_mids = [0.5 * (gs + ge) for gs, ge in (audio.silence_gaps or ()) if t_start < 0.5 * (gs + ge) < t_end]
+    cue_gap_mids: List[Tuple[float, float]] = []
+    for ci in range(len(sorted_cues) - 1):
+        gap = sorted_cues[ci + 1].start - sorted_cues[ci].end
+        if gap >= 0.5:
+            mid_c = 0.5 * (sorted_cues[ci].end + sorted_cues[ci + 1].start)
+            if t_start < mid_c < t_end:
+                cue_gap_mids.append((mid_c, gap))
+
+    # 统计硬切密度：若属于高密快剪（平均 < 4s/刀），大幅降低普通单刀硬切底分，突出跨场景突变与停顿共现
+    raw_cut_count = sum(1 for m in metrics[1:] if m.hist_diff >= preset.scene_cut_threshold and not m.is_soft_cut)
+    fast_cut_mode = (span >= 30.0) and (raw_cut_count / max(1.0, span) >= 0.25)
+
+    def _near_silence_bonus(t: float) -> float:
+        for sm in silence_mids:
+            if abs(sm - t) <= 1.4:
+                return 1.35
+        return 0.0
+
+    def _near_cue_gap_bonus(t: float) -> float:
+        best_g = 0.0
+        for cm, g in cue_gap_mids:
+            if abs(cm - t) <= 1.2:
+                best_g = max(best_g, min(1.5, 0.75 + g * 0.35))
+        return best_g
+
     # 收集候选边界 (timestamp, score)
     cand_bounds: List[Tuple[float, float]] = []
-    for m in metrics[1:]:
-        if m.hist_diff >= preset.scene_cut_threshold and not m.is_soft_cut:
-            cand_bounds.append((m.timestamp, 3.0 + min(1.5, m.hist_diff)))
-        elif m.is_soft_cut:
-            cand_bounds.append((m.timestamp, 2.6))
+    for idx in range(1, len(metrics)):
+        m = metrics[idx]
+        m_shift = float(macro_shifts[idx])
+        shift_z = max(0.0, (m_shift - shift_med) / shift_scale)
+        is_hard = (m.hist_diff >= preset.scene_cut_threshold and not m.is_soft_cut)
+        is_soft = bool(m.is_soft_cut)
+        if is_hard:
+            base_sc = (1.1 + min(0.8, m.hist_diff)) if fast_cut_mode else (2.8 + min(1.4, m.hist_diff))
+            macro_bonus = min(3.8, shift_z * (2.6 if fast_cut_mode else 1.2))
+            sc = base_sc + macro_bonus + _near_silence_bonus(m.timestamp) + _near_cue_gap_bonus(m.timestamp)
+            if sorted_cues and _is_inside_cue(m.timestamp, sorted_cues):
+                sc *= 0.58
+            cand_bounds.append((m.timestamp, sc))
+        elif is_soft:
+            macro_bonus = min(3.0, shift_z * 2.0)
+            sc = 2.4 + macro_bonus + _near_silence_bonus(m.timestamp) + _near_cue_gap_bonus(m.timestamp)
+            if sorted_cues and _is_inside_cue(m.timestamp, sorted_cues):
+                sc *= 0.65
+            cand_bounds.append((m.timestamp, sc))
+        elif fast_cut_mode and shift_z >= 1.15 and 1 < idx < len(metrics) - 1:
+            # 局部跨窗口突变峰值点（即便未触发单帧阈值，如渐变换店/空镜过渡）
+            if m_shift >= macro_shifts[idx - 1] and m_shift >= macro_shifts[idx + 1]:
+                sc = 1.2 + min(3.6, shift_z * 2.4) + _near_silence_bonus(m.timestamp) + _near_cue_gap_bonus(m.timestamp)
+                if sorted_cues and _is_inside_cue(m.timestamp, sorted_cues):
+                    sc *= 0.60
+                cand_bounds.append((m.timestamp, sc))
+
     for gs, ge in (audio.silence_gaps or ()):
         mid_g = 0.5 * (gs + ge)
         if t_start < mid_g < t_end:
-            cand_bounds.append((mid_g, 1.6 + min(1.4, (ge - gs) * 0.5)))
-    for ci in range(len(cues) - 1):
-        gap = cues[ci + 1].start - cues[ci].end
+            sc = 1.6 + min(1.5, (ge - gs) * 0.55) + _near_cue_gap_bonus(mid_g)
+            cand_bounds.append((mid_g, sc))
+    for mid_c, gap in cue_gap_mids:
         if gap >= 0.6:
-            mid_c = 0.5 * (cues[ci].end + cues[ci + 1].start)
-            if t_start < mid_c < t_end:
-                cand_bounds.append((mid_c, 1.4 + min(1.2, gap * 0.4)))
+            sc = 1.4 + min(1.4, gap * 0.45) + _near_silence_bonus(mid_c)
+            cand_bounds.append((mid_c, sc))
 
-    step_t = span / float(n_chap)
+    # 快剪模式下放宽搜索窗并减轻距离惩罚，让章节边界真正吸附到换店/换场景突变点而非死守等分点
+    search_ratio = 0.42 if fast_cut_mode else 0.34
+    dist_weight = 0.28 if fast_cut_mode else 0.50
+    min_chap_gap = step_t * (0.38 if fast_cut_mode else 0.35)
+
     cuts: List[float] = [t_start]
     for k in range(1, n_chap):
         ideal = t_start + k * step_t
-        lo = max(cuts[-1] + step_t * 0.35, ideal - step_t * 0.32)
-        hi = min(t_end - step_t * 0.35, ideal + step_t * 0.32)
+        lo = max(cuts[-1] + min_chap_gap, ideal - step_t * search_ratio)
+        hi = min(t_end - min_chap_gap, ideal + step_t * search_ratio)
         best_t = ideal
         best_sc = 0.0
         for bt, bsc in cand_bounds:
             if lo <= bt <= hi:
-                dist_pen = 1.0 - 0.55 * (abs(bt - ideal) / max(1e-6, step_t * 0.35))
+                dist_pen = 1.0 - dist_weight * (abs(bt - ideal) / max(1e-6, step_t * search_ratio))
                 sc = bsc * dist_pen
                 if sc > best_sc:
                     best_sc, best_t = sc, bt
@@ -4096,12 +4286,13 @@ def segment_video_chapters(
     cuts.append(t_end)
 
     chapters: List[ChapterInfo] = []
-    for cid in range(len(cuts) - 1):
+    n_total_ch = len(cuts) - 1
+    for cid in range(n_total_ch):
         cs, ce = cuts[cid], cuts[cid + 1]
         win_m = [m for m in metrics if cs <= m.timestamp <= ce]
         if not win_m:
             win_m = [min(metrics, key=lambda m: abs(m.timestamp - 0.5 * (cs + ce)))]
-        rep = pick_sharpest_metric(win_m)
+        rep = _pick_chapter_rep_metric(win_m, is_last_chapter=(cid == n_total_ch - 1))
         ch_cuts = sum(1 for m in win_m if (m.hist_diff >= preset.scene_cut_threshold or m.is_soft_cut))
         ch_peaks = len(audio_peaks_in(audio, cs, ce, pad=0.0))
         ov = [c for c in cues if min(c.end, ce) - max(c.start, cs) >= 0.15]
@@ -4144,6 +4335,8 @@ def build_index_overview_markdown(
     audio: AudioAnalysis,
     query: str = "",
     asr_hint: str = "",
+    token_savings: Optional[dict] = None,
+    subtitles_srt_path: str = "",
 ) -> str:
     """生成长视频分层索引模式 (--mode index) 的总览导读文档（含下钻命令）。"""
     dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
@@ -4162,6 +4355,20 @@ def build_index_overview_markdown(
     if audio.has_audio:
         lines.append(
             f"- 音轨分析（`{audio.backend}`）：有效发声占比 `{audio.active_ratio:.0%}` | 高能波峰 **{len(audio.peaks)}** 个 | 静音停顿 **{len(audio.silence_gaps)}** 处"
+        )
+    if token_savings:
+        raw_s = token_savings["raw"]
+        dig_s = token_savings["digest"]
+        red_s = token_savings["reduction_pct"]
+        t_tile = token_savings["token_models"]["gemini_1fps_tile768"]
+        t_p28 = token_savings["token_models"]["patch_28x28"]
+        sz_txt = f"省 {red_s['size_vs_raw']:.2f}%" if red_s["size_vs_raw"] >= 0 else f"增 {abs(red_s['size_vs_raw']):.1f}%"
+        tile_txt = f"省 **{t_tile['saved_pct']:.1f}%**" if t_tile["saved_pct"] >= 0 else f"增 **{abs(t_tile['saved_pct']):.1f}%**"
+        p28_txt = f"省 **{t_p28['saved_pct']:.1f}%**" if t_p28["saved_pct"] >= 0 else f"增 **{abs(t_p28['saved_pct']):.1f}%**"
+        lines.append(
+            f"- 上下文与体积估算：体积 `{raw_s['mb']:.2f} MB → {dig_s['total_mb']:.2f} MB`（{sz_txt}）"
+            f" | Token（768 瓦片）`~{t_tile['baseline_tokens']:,} → ~{t_tile['digest_total_tokens']:,}`（{tile_txt}）"
+            f" | Token（28×28 块）{p28_txt}"
         )
     if query:
         lines.append(f"- **定向关注问题 (`--query`)**：`{query}`（下表带 🎯 为命中章节）")
@@ -4205,11 +4412,16 @@ def build_index_overview_markdown(
             lines.append(f"[{format_timestamp(c.start, False)}] {c.text}")
         lines.append("```")
 
+    reuse_tip = (
+        f"；可加 `--reuse-subtitles \"{subtitles_srt_path}\"` 直接复用首层字幕免重跑 ASR。"
+        if subtitles_srt_path
+        else "。"
+    )
     lines.extend([
         "",
         "## 四、三层阅读建议",
         "1. 若只需整体摘要或回答宏观问题，直接基于上方章节表、接触表与完整字幕作答即可。",
-        "2. 若需细看某章节的动作过程、特写文字或界面变化，运行对应 `--range START END --mode digest`。",
+        f"2. 若需细看某章节的动作过程、特写文字或界面变化，运行对应 `--range START END --mode digest`{reuse_tip}",
         "3. 若仍需看清局部 1~3 秒微动作，再对该区间运行 `--zoom START END`。",
     ])
     return "\n".join(lines) + "\n"
@@ -4370,12 +4582,14 @@ def save_diagnostic_plot(
                 ax2.plot(pk.timestamp, pk.rms, "o", color="#a855f7", markersize=4.5,
                          label="音频突增波峰" if pi == 0 else None)
 
-        cut_alpha = 0.16 if len(cuts) > 80 else 0.42
+        cut_alpha = 0.14 if len(cuts) > 80 else 0.42
         cut_lbl, soft_lbl, grid_lbl, kf_lbl, rev_lbl, kw_lbl, ch_lbl = False, False, False, False, False, False, False
-        for ct in cuts[:400]:
+        plot_cuts = cuts if len(cuts) <= 400 else [cuts[i] for i in np.linspace(0, len(cuts) - 1, 400, dtype=int)]
+        plot_soft = soft_cuts if len(soft_cuts) <= 200 else [soft_cuts[i] for i in np.linspace(0, len(soft_cuts) - 1, 200, dtype=int)]
+        for ct in plot_cuts:
             ax.axvline(ct, color="#dc2626", alpha=cut_alpha, linewidth=0.9, label="硬切转场" if not cut_lbl else None)
             cut_lbl = True
-        for st in soft_cuts[:200]:
+        for st in plot_soft:
             ax.axvline(st, color="#ec4899", alpha=0.50, linestyle="-.", linewidth=1.0, label="渐变软转场" if not soft_lbl else None)
             soft_lbl = True
         if chapters:
@@ -4414,6 +4628,319 @@ def save_diagnostic_plot(
         pass
 
 
+def _estimate_text_tokens(text: str) -> int:
+    """保守估算中英文混合文本 Token 数（CJK ~0.8 tok/字，其余字符 ~0.3 tok）。"""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return int(round(cjk * 0.8 + other * 0.3))
+
+
+def _tile_tokens(w: int, h: int, tile_size: int = 768, tok_per_tile: int = 258) -> int:
+    if w <= 0 or h <= 0:
+        return tok_per_tile
+    if w <= tile_size // 2 and h <= tile_size // 2:
+        return tok_per_tile
+    return max(1, math.ceil(w / float(tile_size)) * math.ceil(h / float(tile_size))) * tok_per_tile
+
+
+def _patch_tokens(w: int, h: int, patch: int = 28) -> int:
+    if w <= 0 or h <= 0:
+        return 1
+    return max(1, math.ceil(w / float(patch)) * math.ceil(h / float(patch)))
+
+
+def estimate_vlm_token_savings(
+    video_path: Path,
+    video_info: dict,
+    image_paths: Sequence[Path],
+    markdown_text: str,
+    extracted_frames_total: int,
+    has_audio: bool = True,
+) -> dict:
+    """
+    基于实测文件大小、分辨率与帧数，计算原视频 vs 预处理产物的多口径压缩率与 VLM Token 估算。
+    支持整片与 --range 局部下钻（下钻时按区间原生帧数与按时长比例估算的等效原片体积对比）。
+    """
+    vw = max(1, int(video_info.get("width") or 1))
+    vh = max(1, int(video_info.get("height") or 1))
+    full_dur = max(0.1, float(video_info.get("duration") or 0.1))
+    native_fps = max(1.0, float(video_info.get("native_fps") or 25.0))
+    full_frames = max(1, int(video_info.get("total_frames") or round(full_dur * native_fps)))
+    range_sec = video_info.get("range_sec")
+    has_range = bool(range_sec and len(range_sec) == 2)
+    eff_span = max(0.1, float(video_info.get("effective_span") or full_dur)) if has_range else full_dur
+    span_frames = max(1, min(full_frames, int(round(eff_span * native_fps)))) if has_range else full_frames
+    fps1_frames = max(1, int(math.ceil(eff_span)))
+
+    full_video_bytes = video_path.stat().st_size if video_path.exists() else 0
+    eff_raw_bytes = int(round(full_video_bytes * min(1.0, eff_span / full_dur))) if has_range else full_video_bytes
+
+    img_bytes = 0
+    img_pixels = 0
+    vis_tok_flat = 0
+    vis_tok_tile768 = 0
+    vis_tok_patch28 = 0
+    valid_imgs = 0
+    for p in image_paths:
+        pp = Path(p)
+        if not pp.exists():
+            continue
+        sz = pp.stat().st_size
+        img_bytes += sz
+        valid_imgs += 1
+        im_w, im_h = 0, 0
+        try:
+            with Image.open(pp) as pim:
+                im_w, im_h = pim.size
+        except Exception:
+            im = imread_unicode(pp)
+            if im is not None:
+                im_h, im_w = im.shape[:2]
+        img_pixels += im_w * im_h
+        vis_tok_flat += 258
+        vis_tok_tile768 += _tile_tokens(im_w, im_h, tile_size=768, tok_per_tile=258)
+        vis_tok_patch28 += _patch_tokens(im_w, im_h, patch=28)
+
+    text_bytes = len(markdown_text.encode("utf-8")) if markdown_text else 0
+    text_tok = _estimate_text_tokens(markdown_text)
+    total_digest_bytes = img_bytes + text_bytes
+
+    raw_pixels_all = span_frames * vw * vh
+    raw_pixels_1fps = fps1_frames * vw * vh
+
+    def _pct(new_v: float, base_v: float) -> float:
+        if base_v <= 0:
+            return 0.0
+        return round((1.0 - new_v / base_v) * 100.0, 2)
+
+    def _ratio(base_v: float, new_v: float) -> float:
+        if new_v <= 0:
+            return 0.0
+        return round(base_v / new_v, 2)
+
+    aud_tok = int(round(eff_span * 32.0)) if has_audio else 0
+    base_gemini_1fps = fps1_frames * 258 + aud_tok
+    base_patch28_1fps = fps1_frames * _patch_tokens(vw, vh, patch=28) + aud_tok
+
+    def _model_row(base_t: int, vis_t: int, txt_t: int) -> dict:
+        tot_t = vis_t + txt_t
+        return {
+            "baseline_tokens": int(base_t),
+            "digest_visual_tokens": int(vis_t),
+            "digest_text_tokens": int(txt_t),
+            "digest_total_tokens": int(tot_t),
+            "saved_pct": _pct(tot_t, base_t),
+            "ratio_x": _ratio(base_t, tot_t),
+        }
+
+    return {
+        "is_range_scoped": has_range,
+        "duration_sec": round(eff_span, 2),
+        "raw": {
+            "bytes": int(eff_raw_bytes),
+            "mb": round(eff_raw_bytes / (1024.0 * 1024.0), 3),
+            "full_video_mb": round(full_video_bytes / (1024.0 * 1024.0), 3),
+            "frames": int(span_frames),
+            "full_video_frames": int(full_frames),
+            "fps1_frames": int(fps1_frames),
+            "pixels_mp": round(raw_pixels_all / 1e6, 2),
+            "fps1_pixels_mp": round(raw_pixels_1fps / 1e6, 2),
+        },
+        "digest": {
+            "images_count": int(valid_imgs),
+            "frames_included": int(extracted_frames_total),
+            "image_bytes": int(img_bytes),
+            "text_bytes": int(text_bytes),
+            "total_bytes": int(total_digest_bytes),
+            "total_mb": round(total_digest_bytes / (1024.0 * 1024.0), 3),
+            "pixels_mp": round(img_pixels / 1e6, 2),
+            "text_chars": len(markdown_text),
+            "text_tokens_est": int(text_tok),
+        },
+        "reduction_pct": {
+            "size_vs_raw": _pct(total_digest_bytes, eff_raw_bytes),
+            "frames_vs_raw": _pct(extracted_frames_total, span_frames),
+            "frames_vs_1fps": _pct(extracted_frames_total, fps1_frames),
+            "pixels_vs_raw": _pct(img_pixels, raw_pixels_all),
+            "pixels_vs_1fps": _pct(img_pixels, raw_pixels_1fps),
+        },
+        "token_models": {
+            "gemini_1fps_flat": _model_row(base_gemini_1fps, vis_tok_flat, text_tok),
+            "gemini_1fps_tile768": _model_row(base_gemini_1fps, vis_tok_tile768, text_tok),
+            "patch_28x28": _model_row(base_patch28_1fps, vis_tok_patch28, text_tok),
+        },
+        "note": "体积/帧数/像素为实测值；Token 为估算值（原生 1 FPS 按 258 vis + 32 aud/s，瓦片按 768x768，文本按中文 0.8 / 其余 0.3 tok）。负值表示极短视频导出高清 JPEG 后略增。",
+    }
+
+
+def save_optimization_comparison_chart(
+    video_name: str,
+    video_info: dict,
+    token_savings: dict,
+    out_png: Path,
+    mode: str = "digest",
+) -> Optional[Path]:
+    """生成单视频 4 面板高清对比图（体积 / 帧数 / 多口径 Token / 总像素）。"""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import FancyBboxPatch
+
+        plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+        plt.rcParams["axes.unicode_minus"] = False
+
+        raw = token_savings["raw"]
+        dig = token_savings["digest"]
+        red = token_savings["reduction_pct"]
+        tm = token_savings["token_models"]
+        tm_flat = tm["gemini_1fps_flat"]
+        tm_tile = tm["gemini_1fps_tile768"]
+        tm_p28 = tm["patch_28x28"]
+
+        fig = plt.figure(figsize=(14.4, 8.8), dpi=160, facecolor="#0f172a")
+        gs = fig.add_gridspec(2, 2, left=0.10, right=0.96, top=0.735, bottom=0.10, wspace=0.28, hspace=0.40)
+
+        scope_tag = "局部区间 (--range)" if token_savings.get("is_range_scoped") else "全片"
+        dur_str = format_timestamp(token_savings.get("duration_sec", 0.0), include_ms=False)
+        fig.text(0.045, 0.935, f"Video-AI-Digest  |  原始视频 vs 预处理优化对比 ({mode})", fontsize=19, fontweight="bold", color="#f8fafc")
+        fig.text(
+            0.045, 0.901,
+            f"视频：{video_name}（{video_info.get('width')}x{video_info.get('height')}，{scope_tag} {dur_str}，{raw['frames']:,} 帧，原片 {raw['mb']:.2f} MB）",
+            fontsize=10.0, color="#94a3b8",
+        )
+
+        def _fmt_delta(p: float) -> str:
+            if p < 0:
+                return f"+{abs(p):.1f}%"
+            if p >= 99.99:
+                return f"↓{p:.3f}%"
+            if p >= 99.9:
+                return f"↓{p:.2f}%"
+            return f"↓{p:.1f}%"
+
+        sz_col = "#f87171" if red["size_vs_raw"] < 0 else "#22d3ee"
+        tile_col = "#f87171" if tm_tile["saved_pct"] < 0 else "#a78bfa"
+        kpis = [
+            ("传输体积变化", _fmt_delta(red["size_vs_raw"]), f"{raw['mb']:.2f} MB → {dig['total_mb']:.2f} MB", sz_col),
+            ("视觉帧数压缩 (vs 原片)", _fmt_delta(red["frames_vs_raw"]), f"{raw['frames']:,} → {dig['frames_included']:,} 帧 (vs 1FPS {_fmt_delta(red['frames_vs_1fps'])})", "#34d399"),
+            ("Token 变化 (768 瓦片)", _fmt_delta(tm_tile["saved_pct"]), f"~{tm_tile['baseline_tokens']:,} → ~{tm_tile['digest_total_tokens']:,} tok", tile_col),
+            ("Token 变化 (28x28 块)", _fmt_delta(tm_p28["saved_pct"]), f"~{tm_p28['baseline_tokens']:,} → ~{tm_p28['digest_total_tokens']:,} tok", "#fbbf24"),
+        ]
+        for i, (lbl, big, sub, col) in enumerate(kpis):
+            x0 = 0.045 + i * 0.233
+            fig.patches.append(
+                FancyBboxPatch(
+                    (x0, 0.812), 0.219, 0.068,
+                    boxstyle="round,pad=0.004,rounding_size=0.01",
+                    transform=fig.transFigure, facecolor="#1e293b", edgecolor=col, linewidth=1.3,
+                )
+            )
+            fig.text(x0 + 0.010, 0.861, lbl, fontsize=8.6, color="#cbd5e1")
+            fig.text(x0 + 0.010, 0.834, big, fontsize=16.5, fontweight="bold", color=col)
+            fig.text(x0 + 0.010, 0.818, sub, fontsize=7.4, color="#94a3b8")
+
+        def _style(ax, title: str, sub: str):
+            ax.set_facecolor("#1e293b")
+            for sp in ("top", "right"):
+                ax.spines[sp].set_visible(False)
+            for sp in ("left", "bottom"):
+                ax.spines[sp].set_color("#334155")
+            ax.tick_params(colors="#cbd5e1", labelsize=8.8)
+            ax.grid(axis="x", color="#334155", linestyle="--", linewidth=0.6, alpha=0.65)
+            ax.set_axisbelow(True)
+            ax.set_title(title, loc="left", fontsize=11.6, fontweight="bold", color="#f8fafc", pad=18)
+            ax.text(0.0, 1.028, sub, transform=ax.transAxes, fontsize=8.0, color="#94a3b8")
+
+        # 1. File size
+        ax1 = fig.add_subplot(gs[0, 0])
+        _style(ax1, "1. 传输文件体积对比 (MB)", "实测原 MP4 vs 导出 JPG + 导读 Markdown")
+        v1 = [max(0.001, raw["mb"]), max(0.001, dig["total_mb"])]
+        l1 = ["原始 MP4" + ("\n(区间按比例)" if token_savings.get("is_range_scoped") else ""), f"预处理产物\n({dig['images_count']}图+文档)"]
+        b1 = ax1.barh([0, 1], v1, color=["#ef4444", "#10b981" if red["size_vs_raw"] >= 0 else "#f59e0b"], height=0.50)
+        if max(v1) / min(v1) >= 20.0:
+            ax1.set_xscale("log")
+            ax1.set_xlim(min(v1) * 0.4, max(v1) * 8.0)
+            ax1.set_xlabel("体积 (MB，对数刻度 log10)", color="#94a3b8", fontsize=8.6)
+        else:
+            ax1.set_xlim(0, max(v1) * 1.45)
+            ax1.set_xlabel("体积 (MB，线性刻度)", color="#94a3b8", fontsize=8.6)
+        ax1.set_yticks([0, 1])
+        ax1.set_yticklabels(l1)
+        ax1.invert_yaxis()
+        for idx_b, (bar, v) in enumerate(zip(b1, v1)):
+            tag = " (基线)" if idx_b == 0 else f" ({_fmt_delta(red['size_vs_raw'])})"
+            xp = v * 1.15 if ax1.get_xscale() == "log" else v + max(v1) * 0.03
+            ax1.text(xp, bar.get_y() + bar.get_height() / 2, f"{v:.2f} MB{tag}", va="center", fontsize=8.5, fontweight="bold", color="#f8fafc")
+
+        # 2. Frames
+        ax2 = fig.add_subplot(gs[0, 1])
+        _style(ax2, "2. 输入视觉帧数对比 (对数刻度)", "原片全帧 vs 1 FPS 常规抽帧 vs 预处理精选画格")
+        v2 = [max(1, raw["frames"]), max(1, raw["fps1_frames"]), max(1, dig["frames_included"])]
+        l2 = ["原片全部帧", "常规 1 FPS", f"预处理 ({mode})"]
+        b2 = ax2.barh([0, 1, 2], v2, color=["#ef4444", "#fb923c", "#10b981"], height=0.52)
+        ax2.set_xscale("log")
+        ax2.set_xlim(max(0.5, min(v2) * 0.45), max(v2) * 18.0)
+        ax2.set_yticks([0, 1, 2])
+        ax2.set_yticklabels(l2)
+        ax2.invert_yaxis()
+        ax2.set_xlabel("帧 / 画格数 (log10)", color="#94a3b8", fontsize=8.6)
+        for idx_b, (bar, v) in enumerate(zip(b2, v2)):
+            tag = " (原片)" if idx_b == 0 else f" ({_fmt_delta((1 - v / max(1, raw['frames'])) * 100)})"
+            ax2.text(v * 1.16, bar.get_y() + bar.get_height() / 2, f"{v:,} 帧{tag}", va="center", fontsize=8.3, fontweight="bold", color="#f8fafc")
+
+        # 3. Multi-model Token comparison
+        ax3 = fig.add_subplot(gs[1, 0])
+        _style(ax3, "3. 三种 VLM 口径 Token 估算 (千 tok)", "对比原生 1 FPS+音轨 vs 预处理（视觉+字幕文本）")
+        m_labels = ["Gemini\n单图 258", "Gemini\n768 瓦片", "Qwen-VL\n28x28 块"]
+        base_vals = [tm_flat["baseline_tokens"] / 1000.0, tm_tile["baseline_tokens"] / 1000.0, tm_p28["baseline_tokens"] / 1000.0]
+        dig_vis = [tm_flat["digest_visual_tokens"] / 1000.0, tm_tile["digest_visual_tokens"] / 1000.0, tm_p28["digest_visual_tokens"] / 1000.0]
+        dig_txt = [tm_flat["digest_text_tokens"] / 1000.0, tm_tile["digest_text_tokens"] / 1000.0, tm_p28["digest_text_tokens"] / 1000.0]
+        xm = np.arange(3)
+        wb = 0.34
+        ax3.grid(axis="x", visible=False)
+        ax3.grid(axis="y", color="#334155", linestyle="--", linewidth=0.6, alpha=0.65)
+        ax3.bar(xm - wb / 2, base_vals, wb, color="#ef4444", label="原生 1 FPS + 音轨")
+        ax3.bar(xm + wb / 2, dig_vis, wb, color="#8b5cf6", label="预处理 · 视觉")
+        ax3.bar(xm + wb / 2, dig_txt, wb, bottom=dig_vis, color="#06b6d4", label="预处理 · 文本/字幕")
+        ymax3 = max(max(base_vals), max(v + t for v, t in zip(dig_vis, dig_txt)), 0.1)
+        ax3.set_ylim(0, ymax3 * 1.32)
+        ax3.set_xticks(xm)
+        ax3.set_xticklabels(m_labels)
+        ax3.set_ylabel("估算 Token (k)", color="#94a3b8", fontsize=8.6)
+        for i in range(3):
+            dt = dig_vis[i] + dig_txt[i]
+            sp = [tm_flat["saved_pct"], tm_tile["saved_pct"], tm_p28["saved_pct"]][i]
+            ax3.text(xm[i] - wb / 2, base_vals[i] + ymax3 * 0.02, f"{base_vals[i]:.1f}k", ha="center", fontsize=7.6, color="#fca5a5", fontweight="bold")
+            ax3.text(xm[i] + wb / 2, dt + ymax3 * 0.02, f"{dt:.1f}k\n({_fmt_delta(sp)})", ha="center", fontsize=7.2, color="#c4b5fd", fontweight="bold")
+        ax3.legend(loc="upper left", frameon=True, facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=7.5)
+
+        # 4. Total pixels
+        ax4 = fig.add_subplot(gs[1, 1])
+        _style(ax4, "4. 输入总像素量对比 (MP，对数刻度)", "1 MP = 100 万像素（按实际 JPEG 宽高统计）")
+        v4 = [max(0.01, raw["pixels_mp"]), max(0.01, raw["fps1_pixels_mp"]), max(0.01, dig["pixels_mp"])]
+        l4 = ["原片全帧像素", "1 FPS 抽帧像素", f"预处理 ({dig['images_count']}图)"]
+        b4 = ax4.barh([0, 1, 2], v4, color=["#ef4444", "#fb923c", "#38bdf8"], height=0.52)
+        ax4.set_xscale("log")
+        ax4.set_xlim(max(0.005, min(v4) * 0.45), max(v4) * 18.0)
+        ax4.set_yticks([0, 1, 2])
+        ax4.set_yticklabels(l4)
+        ax4.invert_yaxis()
+        ax4.set_xlabel("百万像素 MP (log10)", color="#94a3b8", fontsize=8.6)
+        for idx_b, (bar, v) in enumerate(zip(b4, v4)):
+            tag = " (原片)" if idx_b == 0 else f" ({_fmt_delta((1 - v / max(0.01, raw['pixels_mp'])) * 100)})"
+            ax4.text(v * 1.16, bar.get_y() + bar.get_height() / 2, f"{v:,.2f} MP{tag}", va="center", fontsize=8.3, fontweight="bold", color="#f8fafc")
+
+        fig.text(0.045, 0.028, f"口径说明：{token_savings['note']}", fontsize=7.8, color="#64748b")
+        fig.savefig(str(out_png), dpi=160, facecolor="#0f172a")
+        plt.close(fig)
+        return out_png
+    except Exception:
+        return None
+
+
 def export_subtitles_srt(cues: Sequence[SubtitleCue], srt_path: Path) -> None:
     lines: List[str] = []
     for idx, c in enumerate(cues, start=1):
@@ -4435,6 +4962,7 @@ def build_ai_prompt_markdown(
     asr_hint: str = "",
     contact_sheet_name: str = "",
     ocr_ref_cues: Sequence[SubtitleCue] = (),
+    token_savings: Optional[dict] = None,
 ) -> str:
     dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
     orient = "竖屏" if video_info.get("is_vertical") else "横屏"
@@ -4462,14 +4990,24 @@ def build_ai_prompt_markdown(
         lines.append(
             f"- **局部精读区间 (`--range`)**：`{format_timestamp(range_sec[0], False)} ~ {format_timestamp(range_sec[1], False)}`（以下时间戳均为原视频绝对时间）"
         )
+    raw_total_f = int(video_info.get("total_frames", 0) or 0)
+    native_fps_v = max(1.0, float(video_info.get("native_fps") or 25.0))
+    eff_span_v = float(video_info.get("effective_span") or video_info.get("duration") or 0.0)
+    denom_f = (
+        max(1, min(raw_total_f, int(round(eff_span_v * native_fps_v))))
+        if (range_sec and raw_total_f > 0 and eff_span_v > 0)
+        else raw_total_f
+    )
+    scope_lbl = "区间" if range_sec else "原视频"
+    picked_f = sum(len(it.frame_indices) for it in img_items)
     lines.extend([
         f"- 浓缩结果：共 **{len(img_items)} 张主图**"
         + (f" + **1 张全片分镜总览表 (`{contact_sheet_name}`)**" if contact_sheet_name else "")
-        + f"（含 {sum(len(it.frame_indices) for it in img_items)} 个精选画面"
+        + f"（含 {picked_f} 个精选画面"
         + (
-            f"，较原视频 {video_info.get('total_frames', 0)} 帧压缩 "
-            f"{max(0.0, (1.0 - sum(len(it.frame_indices) for it in img_items) / max(1, video_info.get('total_frames', 1))) * 100):.1f}%"
-            if video_info.get("total_frames", 0) > 0
+            f"，较{scope_lbl} {denom_f} 帧压缩 "
+            f"{max(0.0, (1.0 - picked_f / max(1, denom_f)) * 100):.1f}%"
+            if denom_f > 0
             else ""
         )
         + "）"
@@ -4477,6 +5015,20 @@ def build_ai_prompt_markdown(
         "- **重点单帧 (`keyframe`)**：保留高分辨率，用于看清特写文字、物品细节与人物表情。",
         "- **时序动作拼图 (`grid`)**：请严格按格内 `#1 → #2 → ...`（从左到右、从上到下）依时间顺序阅读；红框（如有）由三帧差分精准定位当前帧运动目标。",
     ])
+    if token_savings:
+        t_flat = token_savings["token_models"]["gemini_1fps_flat"]
+        t_tile = token_savings["token_models"]["gemini_1fps_tile768"]
+        t_p28 = token_savings["token_models"]["patch_28x28"]
+        raw_s = token_savings["raw"]
+        dig_s = token_savings["digest"]
+        def _sd(v: float) -> str:
+            return f"省 {v:.1f}%" if v >= 0 else f"增 {abs(v):.1f}%"
+        lines.append(
+            f"- **上下文 Token 估算**：体积 `{raw_s['mb']:.2f} → {dig_s['total_mb']:.2f} MB`"
+            f" | 单图口径 `~{t_flat['baseline_tokens']:,} → ~{t_flat['digest_total_tokens']:,}`（{_sd(t_flat['saved_pct'])}）"
+            f" | 768 瓦片 `~{t_tile['digest_total_tokens']:,}`（{_sd(t_tile['saved_pct'])}）"
+            f" | 28×28 块（{_sd(t_p28['saved_pct'])}）"
+        )
     if video_info.get("outro_trimmed_at") is not None:
         lines.append(f"- **已自动跳过平台片尾页**：`{format_timestamp(video_info['outro_trimmed_at'], False)} ~ {dur}`（加 `--keep-outro` 可保留）")
     if top_title:
@@ -4569,6 +5121,8 @@ def process_video(
     range_start: Optional[float] = None,
     range_end: Optional[float] = None,
     enable_contact_sheet: bool = True,
+    reuse_subtitles: Optional[Path] = None,
+    comparison_chart: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
     if max_images is not None and max_images < 1:
@@ -4671,9 +5225,26 @@ def process_video(
     asr_hint = ""
     has_local_asr = any(importlib.util.find_spec(m) for m in ("faster_whisper", "whisper", "funasr_onnx"))
 
-    if subtitle_mode in ("auto", "sidecar"):
+    reused_sub_loaded = False
+    if reuse_subtitles is not None:
+        rp = Path(reuse_subtitles)
+        if rp.is_dir():
+            cand_srt = rp / "subtitles.srt"
+            if cand_srt.exists():
+                rp = cand_srt
+        if not rp.exists() or not rp.is_file():
+            raise FileNotFoundError(f"--reuse-subtitles 指定的字幕文件不存在: {reuse_subtitles}")
+        raw_sub_txt = rp.read_text(encoding="utf-8", errors="ignore")
+        parsed_reuse = parse_srt_or_vtt(raw_sub_txt)
+        if parsed_reuse:
+            cues = parsed_reuse
+            sub_source = f"复用已有字幕 ({rp.name})"
+            reused_sub_loaded = True
+            log_info(f"      [字幕复用] 已从 {rp.name} 加载 {len(cues)} 条字幕（跳过 OCR/ASR）")
+
+    if not reused_sub_loaded and subtitle_mode in ("auto", "sidecar"):
         cues, sub_source = try_sidecar_subtitles(video_path)
-    if not cues and subtitle_mode in ("auto", "soft"):
+    if not reused_sub_loaded and not cues and subtitle_mode in ("auto", "soft"):
         cues, sub_source = try_embedded_soft_subtitles(video_path, scratch_dir=output_dir)
 
     if cues and has_range:
@@ -4683,7 +5254,8 @@ def process_video(
 
     # ASR 优先路径（--asr prefer，或较长口播视频跳过海量 OCR 直出完整转写）
     prefer_asr_now = (
-        not cues
+        not reused_sub_loaded
+        and not cues
         and subtitle_mode == "auto"
         and wav_created
         and has_local_asr
@@ -4699,7 +5271,7 @@ def process_video(
         if asr_cues:
             cues, sub_source = asr_cues, asr_src
 
-    need_hard = (subtitle_mode == "hard") or (subtitle_mode == "auto" and not cues)
+    need_hard = (not reused_sub_loaded) and ((subtitle_mode == "hard") or (subtitle_mode == "auto" and not cues))
     need_title = preset.extract_top_title and subtitle_mode != "none"
     hard_cues_raw: List[SubtitleCue] = []
     if need_hard or need_title:
@@ -4715,13 +5287,14 @@ def process_video(
 
     # 本地 ASR 兜底 & OCR+ASR 协同补全（高发声视频硬字幕残缺时自动互补，保留 OCR 供专有名词纠偏）
     need_asr_augment = (
-        asr_mode == "auto"
+        (not reused_sub_loaded)
+        and asr_mode == "auto"
         and subtitle_mode == "auto"
         and bool(hard_cues_raw)
         and has_local_asr
         and should_augment_ocr_with_asr(hard_cues_raw, audio, effective_span)
     )
-    should_asr = (
+    should_asr = (not reused_sub_loaded) and (
         (asr_mode == "force")
         or (asr_mode == "auto" and not cues and subtitle_mode != "none" and audio.has_audio)
         or (asr_mode == "prefer" and not cues and subtitle_mode != "none" and audio.has_audio)
@@ -4760,6 +5333,7 @@ def process_video(
 
     if cues:
         export_subtitles_srt(cues, output_dir / "subtitles.srt")
+    subtitles_srt_str = str(output_dir / "subtitles.srt") if cues else ""
 
     total_cuts = int(video_info.get("hard_cuts_count", 0)) + int(video_info.get("soft_cuts_count", 0))
     eff_mode = resolve_effective_mode(
@@ -4771,6 +5345,12 @@ def process_video(
         has_range=has_range,
     )
     total_frames = max(1, int(video_info.get("total_frames") or 0))
+    native_fps_eff = max(1.0, float(video_info.get("native_fps") or 25.0))
+    denom_frames = (
+        max(1, min(total_frames, int(round(effective_span * native_fps_eff))))
+        if (has_range and effective_span > 0)
+        else total_frames
+    )
     prompt_path = output_dir / "prompt_for_ai.md"
 
     # ---- 分支 A：长视频分层章节总览模式 (--mode index) ----
@@ -4815,17 +5395,34 @@ def process_video(
         chapters_json_path = output_dir / "chapters.json"
         chapters_json_path.write_text(json.dumps(chapters_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        img_abs = [str(images_dir / fn) for fn in sheet_files]
+        extracted_frames_total = len(chapters)
+        frame_reduction_pct = round(max(0.0, (1.0 - extracted_frames_total / denom_frames) * 100.0), 2)
+
+        overview_md_draft = build_index_overview_markdown(
+            video_path, video_info, preset, chapters, sheet_files, cues, sub_source, ocr_ref_cues, audio,
+            query=query, asr_hint=asr_hint, subtitles_srt_path=subtitles_srt_str,
+        )
+        token_savings = estimate_vlm_token_savings(
+            video_path, video_info, [images_dir / fn for fn in sheet_files],
+            overview_md_draft, extracted_frames_total, has_audio=audio.has_audio,
+        )
         overview_md = build_index_overview_markdown(
             video_path, video_info, preset, chapters, sheet_files, cues, sub_source, ocr_ref_cues, audio,
-            query=query, asr_hint=asr_hint,
+            query=query, asr_hint=asr_hint, token_savings=token_savings, subtitles_srt_path=subtitles_srt_str,
         )
         overview_path = output_dir / "overview.md"
         overview_path.write_text(overview_md, encoding="utf-8")
         prompt_path.write_text(overview_md, encoding="utf-8")
 
-        img_abs = [str(images_dir / fn) for fn in sheet_files]
-        extracted_frames_total = len(chapters)
-        frame_reduction_pct = round(max(0.0, (1.0 - extracted_frames_total / total_frames) * 100.0), 2)
+        comp_chart_path_str = ""
+        if comparison_chart:
+            saved_cmp = save_optimization_comparison_chart(
+                video_path.name, video_info, token_savings, output_dir / "optimization_comparison.png", mode="index"
+            )
+            if saved_cmp is not None:
+                comp_chart_path_str = str(saved_cmp)
+
         elapsed_sec = round(time.perf_counter() - t0, 2)
         summary = {
             "status": "ok",
@@ -4874,9 +5471,12 @@ def process_video(
             "chapters_json": str(chapters_json_path),
             "overview_markdown": str(overview_path),
             "subtitles_count": len(cues),
+            "subtitles_srt": subtitles_srt_str,
             "ocr_reference_count": len(ocr_ref_cues),
             "subtitle_source": sub_source,
             "asr_hint": asr_hint,
+            "token_savings": token_savings,
+            "comparison_chart": comp_chart_path_str,
             "elapsed_sec": elapsed_sec,
             "output_dir": str(output_dir),
             "prompt_markdown": str(prompt_path),
@@ -4921,11 +5521,6 @@ def process_video(
 
     log_info("[4/4] 生成图文同步 AI 导读包与声画诊断曲线图 ...")
     save_diagnostic_plot(metrics, rendered, cues, audio, preset, output_dir / "motion_curve.png")
-    prompt_md = build_ai_prompt_markdown(
-        video_path.name, video_info, preset, rendered, cues, sub_source, top_title, sub_band, audio,
-        query=query, asr_hint=asr_hint, contact_sheet_name=contact_sheet_name, ocr_ref_cues=ocr_ref_cues,
-    )
-    prompt_path.write_text(prompt_md, encoding="utf-8")
 
     img_items = [it for it in rendered if it.image_filename]
     img_files = [it.image_filename for it in img_items]
@@ -4934,7 +5529,32 @@ def process_video(
     cs_abs = [str(images_dir / fn) for fn in cs_list]
     revisit_cnt = sum(1 for it in rendered if it.kind == "revisit")
     extracted_frames_total = sum(len(it.frame_indices) for it in img_items)
-    frame_reduction_pct = round(max(0.0, (1.0 - extracted_frames_total / total_frames) * 100.0), 2)
+    frame_reduction_pct = round(max(0.0, (1.0 - extracted_frames_total / denom_frames) * 100.0), 2)
+
+    all_out_img_paths = [images_dir / fn for fn in (cs_list + img_files)]
+    prompt_md_draft = build_ai_prompt_markdown(
+        video_path.name, video_info, preset, rendered, cues, sub_source, top_title, sub_band, audio,
+        query=query, asr_hint=asr_hint, contact_sheet_name=contact_sheet_name, ocr_ref_cues=ocr_ref_cues,
+    )
+    token_savings = estimate_vlm_token_savings(
+        video_path, video_info, all_out_img_paths,
+        prompt_md_draft, extracted_frames_total, has_audio=audio.has_audio,
+    )
+    prompt_md = build_ai_prompt_markdown(
+        video_path.name, video_info, preset, rendered, cues, sub_source, top_title, sub_band, audio,
+        query=query, asr_hint=asr_hint, contact_sheet_name=contact_sheet_name, ocr_ref_cues=ocr_ref_cues,
+        token_savings=token_savings,
+    )
+    prompt_path.write_text(prompt_md, encoding="utf-8")
+
+    comp_chart_path_str = ""
+    if comparison_chart:
+        saved_cmp = save_optimization_comparison_chart(
+            video_path.name, video_info, token_savings, output_dir / "optimization_comparison.png", mode="digest"
+        )
+        if saved_cmp is not None:
+            comp_chart_path_str = str(saved_cmp)
+
     elapsed_sec = round(time.perf_counter() - t0, 2)
     summary = {
         "status": "ok",
@@ -4983,9 +5603,12 @@ def process_video(
         "chapters_json": "",
         "overview_markdown": "",
         "subtitles_count": len(cues),
+        "subtitles_srt": subtitles_srt_str,
         "ocr_reference_count": len(ocr_ref_cues),
         "subtitle_source": sub_source,
         "asr_hint": asr_hint,
+        "token_savings": token_savings,
+        "comparison_chart": comp_chart_path_str,
         "elapsed_sec": elapsed_sec,
         "output_dir": str(output_dir),
         "prompt_markdown": str(prompt_path),
@@ -5002,7 +5625,7 @@ def process_video(
 def main() -> None:
     global _LOG_TO_STDERR
     parser = argparse.ArgumentParser(
-        description="Video-AI-Digest v4.0：面向多模态大模型 / AI Agent 的智能视频浓缩、长视频分层索引与 GPU 加速字幕工具"
+        description="Video-AI-Digest v4.1：面向多模态大模型 / AI Agent 的智能视频浓缩、跨场景分层索引、GPU 加速字幕与 Token 优化对比工具"
     )
     parser.add_argument("target", nargs="?", type=str, help="输入视频路径、包含多个视频的文件夹路径，或网页链接 (http/https)")
     parser.add_argument("-o", "--output", type=Path, default=None, help="输出目录（默认 output/<视频名>）")
@@ -5014,6 +5637,8 @@ def main() -> None:
     parser.add_argument("--sample-fps", type=float, default=None, help="覆盖动态平滑计算的扫描帧率")
     parser.add_argument("--grid", type=str, default=None, choices=["auto", "2x2", "2x3", "2x4", "3x2", "3x3", "4x3"], help="覆盖动作拼图布局")
     parser.add_argument("--no-contact-sheet", action="store_true", help="关闭快剪/中长视频自动附加的全片分镜总览接触表")
+    parser.add_argument("--reuse-subtitles", type=Path, default=None, help="复用已有 SRT/VTT 字幕文件或首层输出目录（--range 下钻时跳过重跑 OCR/ASR）")
+    parser.add_argument("--comparison-chart", action="store_true", help="生成原始视频 vs 预处理的多口径 Token/体积/帧数/像素对比图 optimization_comparison.png")
     parser.add_argument("--query", type=str, default="", help="按用户问题定向加权抽帧（支持中英文关键词 + 可选 CLIP）")
     parser.add_argument("--subtitle-mode", type=str, default="auto", choices=["auto", "sidecar", "soft", "hard", "none"], help="字幕提取模式")
     parser.add_argument("--subtitle-band", type=str, default=None, help="手动指定硬字幕纵向比例范围，如 0.58,0.82")
@@ -5170,6 +5795,8 @@ def main() -> None:
                 range_start=range_start_sec,
                 range_end=range_end_sec,
                 enable_contact_sheet=not args.no_contact_sheet,
+                reuse_subtitles=args.reuse_subtitles,
+                comparison_chart=args.comparison_chart,
             )
             summaries.append(s)
         except Exception as exc:
@@ -5229,6 +5856,19 @@ def main() -> None:
             print(f"提取字幕数 : {s['subtitles_count']} 条 ({s['subtitle_source']})")
             if s["asr_hint"]:
                 print(f"ASR 提示   : {s['asr_hint']}")
+            ts = s.get("token_savings")
+            if ts:
+                tt = ts["token_models"]["gemini_1fps_tile768"]
+                tp = ts["token_models"]["patch_28x28"]
+                tt_s = f"省 {tt['saved_pct']:.1f}%" if tt["saved_pct"] >= 0 else f"增 {abs(tt['saved_pct']):.1f}%"
+                tp_s = f"省 {tp['saved_pct']:.1f}%" if tp["saved_pct"] >= 0 else f"增 {abs(tp['saved_pct']):.1f}%"
+                print(
+                    f"Token 估算 : 体积 {ts['raw']['mb']:.2f}->{ts['digest']['total_mb']:.2f} MB "
+                    f"| 768瓦片 ~{tt['baseline_tokens']:,}->~{tt['digest_total_tokens']:,} ({tt_s}) "
+                    f"| 28x28块 ({tp_s})"
+                )
+            if s.get("comparison_chart"):
+                print(f"优化对比图 : {s['comparison_chart']}")
             print(f"AI 导读文档: {s['prompt_markdown']}")
 
 

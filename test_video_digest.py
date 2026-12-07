@@ -790,6 +790,110 @@ class TestVideoDigestE2E(unittest.TestCase):
         )
         self.assertEqual(r_off["contact_sheets"], [])
 
+    def test_token_savings_and_comparison_chart(self):
+        w, h, fps = 480, 270, 10
+        s1 = _make_textured_scene(w, h, bg_rgb=(210, 110, 80), seed=301)
+        s2 = _make_textured_scene(w, h, bg_rgb=(80, 140, 210), seed=302)
+        vp = self.tmp_root / "tok_demo.mp4"
+        _write_video(vp, [s1] * 40 + [s2] * 40, fps=fps)  # 8s, 80 frames
+        out_dir = self.tmp_root / "out_tok"
+        res = vd.process_video(
+            vp, out_dir, subtitle_mode="none", enable_audio=False, comparison_chart=True,
+        )
+        ts = res["token_savings"]
+        self.assertIn("gemini_1fps_flat", ts["token_models"])
+        self.assertIn("gemini_1fps_tile768", ts["token_models"])
+        self.assertIn("patch_28x28", ts["token_models"])
+        self.assertEqual(ts["raw"]["frames"], 80)
+        self.assertGreater(ts["digest"]["images_count"], 0)
+        self.assertTrue(res["comparison_chart"] and Path(res["comparison_chart"]).exists())
+        self.assertGreater(Path(res["comparison_chart"]).stat().st_size, 10_000)
+        md_txt = Path(res["prompt_markdown"]).read_text(encoding="utf-8")
+        self.assertIn("上下文 Token 估算", md_txt)
+
+    def test_macro_scene_chapter_segmentation_and_rep_avoid_credits(self):
+        # 构造 90s 快剪序列（1 FPS）：前 38s 为场景 A（暖色微抖动快切），后 52s 为场景 B（冷色微抖动快切）
+        # 等分点在 45s，但真实跨场景换店突变在 38s；且末尾 86~89s 为暗底高锐度片尾歌单屏
+        h_a1 = np.zeros(16, dtype=np.float32); h_a1[1] = 0.7; h_a1[2] = 0.3
+        h_a2 = np.zeros(16, dtype=np.float32); h_a2[1] = 0.4; h_a2[3] = 0.6
+        h_b1 = np.zeros(16, dtype=np.float32); h_b1[10] = 0.7; h_b1[11] = 0.3
+        h_b2 = np.zeros(16, dtype=np.float32); h_b2[10] = 0.4; h_b2[12] = 0.6
+        ta = np.full((36, 64), 175, dtype=np.uint8)
+        tb = np.full((36, 64), 85, dtype=np.uint8)
+        metrics = []
+        for t in range(90):
+            in_a = t < 38
+            hist = (h_a1 if t % 2 == 0 else h_a2) if in_a else (h_b1 if t % 2 == 0 else h_b2)
+            thumb = ta if in_a else tb
+            is_credit = t >= 86
+            metrics.append(
+                vd.FrameMetric(
+                    frame_idx=t * 30,
+                    timestamp=float(t),
+                    hist=hist,
+                    hist_diff=0.55 if t % 2 == 0 else 0.1,  # 模拟高频快切
+                    local_motion=0.2,
+                    sharpness=9500.0 if is_credit else (220.0 + (t % 5) * 10.0),
+                    thumb_gray=thumb,
+                    mean_gray=38.0 if is_credit else (150.0 if in_a else 110.0),
+                    std_gray=55.0 if is_credit else 42.0,
+                    dark_ratio=0.72 if is_credit else 0.12,
+                )
+            )
+        # 在 45s 等分点放一条跨越句，38s 放句间停顿
+        cues = [
+            vd.SubtitleCue(34.0, 37.4, "第一家店吃完收尾"),
+            vd.SubtitleCue(38.6, 42.0, "来到第二家新店"),
+            vd.SubtitleCue(43.5, 47.0, "这句正好跨过机械等分点"),
+        ]
+        audio = vd.AudioAnalysis(has_audio=True, silence_gaps=[(37.5, 38.5)])
+        chaps = vd.segment_video_chapters(metrics, cues, audio, vd.PRESETS["long"], target_chapters=2)
+        self.assertEqual(len(chaps), 2)
+        self.assertLessEqual(abs(chaps[0].end_sec - 38.0), 2.5, f"章节边界应吸附到真实换店点 38s 而非 45s: {chaps[0].end_sec}")
+        self.assertLess(chaps[1].rep_timestamp, 84.0, f"末章代表帧应避开片尾暗底高锐度歌单屏: {chaps[1].rep_timestamp}")
+
+    def test_reuse_subtitles_and_range_frame_reduction_denom(self):
+        w, h, fps = 320, 180, 10
+        scenes = [
+            _make_textured_scene(w, h, bg_rgb=(200, 90, 90), seed=401),
+            _make_textured_scene(w, h, bg_rgb=(90, 190, 100), seed=402),
+            _make_textured_scene(w, h, bg_rgb=(90, 100, 210), seed=403),
+            _make_textured_scene(w, h, bg_rgb=(210, 190, 80), seed=404),
+        ]
+        vp = self.tmp_root / "reuse_demo.mp4"
+        _write_video(vp, [s for s in scenes for _ in range(30)], fps=fps)  # 12s = 120 frames
+        cache_dir = self.tmp_root / "idx_cache"
+        cache_dir.mkdir(exist_ok=True)
+        (cache_dir / "subtitles.srt").write_text(
+            "1\n00:00:00,500 --> 00:00:02,200\n第一段复用字幕\n\n"
+            "2\n00:00:06,200 --> 00:00:08,400\n第三段复用目标字幕\n",
+            encoding="utf-8",
+        )
+        # 传目录即可自动找到 subtitles.srt，并按 --range 00:06~00:09 精确过滤
+        r_dir = vd.process_video(
+            vp, self.tmp_root / "out_reuse_dir",
+            range_start=6.0, range_end=9.0, mode="digest",
+            enable_audio=False, reuse_subtitles=cache_dir,
+        )
+        self.assertEqual(r_dir["subtitles_count"], 1)
+        self.assertIn("复用已有字幕", r_dir["subtitle_source"])
+        # 分母应为区间 ~30 帧而非全片 120 帧
+        self.assertTrue(r_dir["token_savings"]["is_range_scoped"])
+        self.assertLessEqual(r_dir["token_savings"]["raw"]["frames"], 35)
+        expected_red = round(max(0.0, (1.0 - r_dir["extracted_frames_total"] / r_dir["token_savings"]["raw"]["frames"]) * 100.0), 2)
+        self.assertAlmostEqual(r_dir["estimated_frame_reduction_pct"], expected_red, delta=4.0)
+
+    def test_diagnostic_plot_many_cuts_uniform_sampling(self):
+        # 600 处硬切绘图应均匀抽样且不抛异常
+        h0 = np.ones(8, dtype=np.float32) / 8.0
+        metrics = [
+            vd.FrameMetric(frame_idx=i, timestamp=float(i), hist=h0, hist_diff=0.8, local_motion=0.2, sharpness=100.0)
+            for i in range(600)
+        ]
+        out_png = self.tmp_root / "many_cuts.png"
+        vd.save_diagnostic_plot(metrics, [], [], vd.AudioAnalysis(), vd.PRESETS["long"], out_png)
+        self.assertTrue(out_png.exists() and out_png.stat().st_size > 5_000)
+
 
 if __name__ == "__main__":
     unittest.main()
