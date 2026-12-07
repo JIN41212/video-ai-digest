@@ -1,0 +1,5236 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Video-AI-Digest v4.0: 面向多模态大模型 / AI Agent 的轻量智能视频浓缩、长视频分层索引与字幕提取工具
+
+核心特性：
+1. 多场景预设 (--preset auto | short | vlog | long | slides) + 平滑连续动态策略（FPS / Seek / 预算 / 章节 / 音频超时按有效时长平滑自适应，拒绝硬阈值一刀切）
+2. 混合防抖（亚像素平移 + 稀疏光流 RANSAC 相似仿射）+ 中心偏置三帧差分红框 + 统一流式滑窗低内存扫描（长视频内存恒定 < 50MB）
+3. 硬切 + 渐变软转场双通道分镜 + SlowFast 输出（keyframe + 自适应 grid）+ 快剪分镜总览接触表 (Contact Sheet)
+4. GPU 自动加速 (--device auto | cuda | cpu)：自动注册 NVIDIA CUDA/cuDNN 运行时 DLL，faster-whisper 优先 CUDA float16 与本地缓存秒开，异常自动回退 CPU int8
+5. 流式分块音轨分析 + VAD 静音停顿检测 + 四通道字幕提取（外挂 -> 软字幕 -> 硬字幕 OCR + 高频常驻边缘词块抑制 -> OCR/ASR 协同互补）
+6. 长视频三层按需下钻 (--mode index 章节总览 -> --range START END 局部精读 -> --zoom START END 逐帧放大)
+7. 工程与 Agent 友好：单视频 / 目录批量 / URL / --query 定向加权 / --json / --check-env
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import dataclasses
+import difflib
+import functools
+import glob
+import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import site
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from pathlib import Path
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".flv", ".wmv"}
+
+# 运行日志函数（--json 模式下自动输出到 stderr，保证 stdout 是纯净 JSON）
+_LOG_TO_STDERR = False
+
+
+def log_info(msg: str) -> None:
+    stream = sys.stderr if _LOG_TO_STDERR else sys.stdout
+    print(msg, file=stream)
+
+
+# ============================================================================
+# 场景预设配置
+# ============================================================================
+
+@dataclasses.dataclass
+class PresetConfig:
+    name: str
+    label: str
+    sample_fps: float
+    max_images: int
+    grid_spec: str
+    auto_subtitle_band: bool
+    default_sub_band: Tuple[float, float]
+    extract_top_title: bool
+    top_title_band: Tuple[float, float]
+    global_dedup: bool
+    dedup_threshold: float
+    scene_cut_threshold: float
+    abs_motion_floor: float
+    min_burst_duration: float
+    min_roi_ratio: float
+    subtitle_guided: bool
+    trim_platform_outro: bool = True
+    min_grid_span: float = 1.6
+    min_gap_to_fill: float = 2.4
+    audio_guided: bool = True
+    allow_grids: bool = True
+
+
+PRESETS: Dict[str, PresetConfig] = {
+    "short": PresetConfig(
+        name="short",
+        label="短视频模式（抖音/小红书/B站：高采样、竖屏适配、去片尾、自动字幕带、顶部标题、声画联动、全局去重）",
+        sample_fps=12.0,
+        max_images=6,
+        grid_spec="auto",
+        auto_subtitle_band=True,
+        default_sub_band=(0.56, 0.87),
+        extract_top_title=True,
+        top_title_band=(0.04, 0.22),
+        global_dedup=True,
+        dedup_threshold=0.14,
+        scene_cut_threshold=0.32,
+        abs_motion_floor=0.022,
+        min_burst_duration=0.35,
+        min_roi_ratio=0.004,
+        subtitle_guided=True,
+        trim_platform_outro=True,
+        min_grid_span=1.6,
+        min_gap_to_fill=2.2,
+        audio_guided=True,
+    ),
+    "vlog": PresetConfig(
+        name="vlog",
+        label="随手拍 Vlog 模式（混合抗抖、声画联动、均衡采样、保留生活细节）",
+        sample_fps=8.0,
+        max_images=8,
+        grid_spec="auto",
+        auto_subtitle_band=True,
+        default_sub_band=(0.74, 0.96),
+        extract_top_title=False,
+        top_title_band=(0.04, 0.20),
+        global_dedup=True,
+        dedup_threshold=0.11,
+        scene_cut_threshold=0.35,
+        abs_motion_floor=0.026,
+        min_burst_duration=0.45,
+        min_roi_ratio=0.005,
+        subtitle_guided=True,
+        trim_platform_outro=True,
+        min_grid_span=1.8,
+        min_gap_to_fill=3.5,
+        audio_guided=True,
+    ),
+    "long": PresetConfig(
+        name="long",
+        label="长视频模式（低采样+快速Seek提速、强去重、适合测评/教程/会议）",
+        sample_fps=3.0,
+        max_images=12,
+        grid_spec="auto",
+        auto_subtitle_band=True,
+        default_sub_band=(0.74, 0.96),
+        extract_top_title=False,
+        top_title_band=(0.04, 0.18),
+        global_dedup=True,
+        dedup_threshold=0.15,
+        scene_cut_threshold=0.32,
+        abs_motion_floor=0.028,
+        min_burst_duration=0.80,
+        min_roi_ratio=0.005,
+        subtitle_guided=True,
+        trim_platform_outro=False,
+        min_grid_span=2.4,
+        min_gap_to_fill=12.0,
+        audio_guided=True,
+        allow_grids=True,
+    ),
+    "slides": PresetConfig(
+        name="slides",
+        label="PPT/网课/会议翻页模式（关闭动作拼图，按画面与版面翻页去重，每页保留 1 张高清单帧 + 同期字幕）",
+        sample_fps=1.2,
+        max_images=12,
+        grid_spec="auto",
+        auto_subtitle_band=True,
+        default_sub_band=(0.82, 0.99),
+        extract_top_title=False,
+        top_title_band=(0.02, 0.16),
+        global_dedup=True,
+        dedup_threshold=0.06,
+        scene_cut_threshold=0.18,
+        abs_motion_floor=0.05,
+        min_burst_duration=2.0,
+        min_roi_ratio=0.01,
+        subtitle_guided=True,
+        trim_platform_outro=False,
+        min_grid_span=3.0,
+        min_gap_to_fill=28.0,
+        audio_guided=False,
+        allow_grids=False,
+    ),
+}
+
+PLATFORM_NOISE_PATTERNS = (
+    r"抖音搜索", r"来抖音", r"发现更多创作者", r"记录美好生活", r"抖音号", r"douyin",
+    r"快手号", r"快手搜索", r"小红书号", r"小红书搜索", r"视频号", r"微信搜索",
+    r"bilibili", r"哔哩哔哩", r"一键三连", r"剪映", r"capcut", r"tiktok",
+)
+
+HIGHLIGHT_KEYWORDS = (
+    "注意看", "看这个", "快看", "仔细看", "重点", "关键", "结果", "突然", "居然",
+    "竟然", "没想到", "反转", "离谱", "变化", "变色", "对比", "区别", "隐藏",
+    "秘诀", "教程", "第一步", "第二步", "第三步", "最后", "总结", "避坑", "揭晓",
+    "真假", "测评", "打开", "展示", "特写", "看一眼", "吓", "绝了", "推荐",
+    "look", "watch", "suddenly", "result", "compare", "secret", "warning", "finally",
+)
+
+QUERY_STOPWORDS = {
+    "这个", "那个", "视频", "里面", "请问", "帮我", "看看", "一下", "什么", "怎么",
+    "如何", "怎样", "哪些", "具体", "详细", "画面", "出现", "以及", "还是", "是不是",
+    "是什么", "有什么", "为什么", "表达", "讲了", "说了", "意思", "内容", "主要",
+    "有没有", "是否", "可以", "哪里", "哪个", "多少", "时候", "觉得", "分析", "总结",
+    "the", "this", "that", "video", "what", "when", "where", "how", "why", "does",
+    "is", "are", "was", "were", "in", "on", "of", "to", "for", "and", "or", "with", "about",
+}
+
+
+# ============================================================================
+# 数据结构
+# ============================================================================
+
+@dataclasses.dataclass
+class FrameMetric:
+    frame_idx: int
+    timestamp: float
+    hist: np.ndarray
+    hist_diff: float
+    local_motion: float
+    sharpness: float
+    is_blur: bool = False
+    is_soft_cut: bool = False
+    motion_bbox: Optional[Tuple[float, float, float, float]] = None
+    motion_area_ratio: float = 0.0
+    sub_edge_map: Optional[np.ndarray] = None
+    small_gray: Optional[np.ndarray] = None
+    small_bgr: Optional[np.ndarray] = None
+    thumb_gray: Optional[np.ndarray] = None
+    mean_gray: float = 128.0
+    std_gray: float = 40.0
+    dark_ratio: float = 0.0
+    white_ratio: float = 0.0
+    sub_ink_ratio: float = 0.0
+    sub_edge_diff: float = 0.0
+    query_sim: float = 0.0
+
+
+@dataclasses.dataclass
+class AudioPeak:
+    timestamp: float
+    rms: float
+    onset: float
+    label: str = "音量突增"
+
+
+@dataclasses.dataclass
+class AudioAnalysis:
+    has_audio: bool = False
+    backend: str = ""
+    duration: float = 0.0
+    mean_rms: float = 0.0
+    active_ratio: float = 0.0
+    times: List[float] = dataclasses.field(default_factory=list)
+    rms_norm: List[float] = dataclasses.field(default_factory=list)
+    peaks: List[AudioPeak] = dataclasses.field(default_factory=list)
+    silence_gaps: List[Tuple[float, float]] = dataclasses.field(default_factory=list)
+    saved_wav: str = ""
+
+
+@dataclasses.dataclass
+class ChapterInfo:
+    chapter_id: int
+    start_sec: float
+    end_sec: float
+    rep_frame_idx: int
+    rep_timestamp: float
+    cuts_count: int = 0
+    audio_peaks_count: int = 0
+    subtitle_count: int = 0
+    summary_text: str = ""
+    keywords: List[str] = dataclasses.field(default_factory=list)
+    query_hits: List[str] = dataclasses.field(default_factory=list)
+    sheet_filename: str = ""
+    cell_index: int = 0
+
+
+@dataclasses.dataclass
+class SubtitleCue:
+    start: float
+    end: float
+    text: str
+    is_highlight: bool = False
+    matched_keywords: List[str] = dataclasses.field(default_factory=list)
+    query_hits: List[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class DigestItem:
+    kind: str                 # "keyframe" | "grid" | "revisit"
+    start_time: float
+    end_time: float
+    frame_indices: List[int]
+    timestamps: List[float]
+    image_filename: str = ""
+    description: str = ""
+    grid_rows: int = 0
+    grid_cols: int = 0
+    roi_boxes: Optional[List[Optional[Tuple[float, float, float, float]]]] = None
+    revisit_ref: str = ""
+    trigger_reason: str = ""
+    anchor_hist: Optional[np.ndarray] = None
+
+
+# ============================================================================
+# 通用工具函数 & 环境自检
+# ============================================================================
+
+_BINARY_CACHE: Dict[str, str] = {}
+_RAPIDOCR_ENGINE_CACHE: Dict[str, object] = {}
+_FASTER_WHISPER_CACHE: Dict[Tuple[str, str], object] = {}
+_DLL_DIR_HANDLES: List[object] = []
+_NVIDIA_DLL_REGISTERED = False
+
+
+def _register_nvidia_dll_dirs() -> List[str]:
+    """Windows 下自动注册 pip 安装的 nvidia/*/bin DLL 目录（cublas/cudnn/nvrtc 等），保留句柄防 GC 回收。"""
+    global _NVIDIA_DLL_REGISTERED
+    found_dirs: List[str] = []
+    if os.name != "nt":
+        return found_dirs
+    bases: List[str] = []
+    try:
+        usp = site.getusersitepackages()
+        if isinstance(usp, str):
+            bases.append(usp)
+    except Exception:
+        pass
+    try:
+        bases.extend(site.getsitepackages())
+    except Exception:
+        pass
+    seen: set[str] = set()
+    cur_path = os.environ.get("PATH", "")
+    cur_parts = {p.lower() for p in cur_path.split(os.pathsep) if p}
+    for base in bases:
+        nv_root = Path(base) / "nvidia"
+        if not nv_root.is_dir():
+            continue
+        for bin_dir in sorted(nv_root.glob("*/bin")):
+            if not bin_dir.is_dir():
+                continue
+            ds = str(bin_dir.resolve())
+            if ds.lower() in seen:
+                continue
+            seen.add(ds.lower())
+            found_dirs.append(ds)
+            if not _NVIDIA_DLL_REGISTERED:
+                try:
+                    if hasattr(os, "add_dll_directory"):
+                        _DLL_DIR_HANDLES.append(os.add_dll_directory(ds))
+                except OSError:
+                    pass
+                if ds.lower() not in cur_parts:
+                    cur_path = ds + os.pathsep + cur_path
+                    cur_parts.add(ds.lower())
+    if not _NVIDIA_DLL_REGISTERED and found_dirs:
+        os.environ["PATH"] = cur_path
+    _NVIDIA_DLL_REGISTERED = True
+    return found_dirs
+
+
+def detect_gpu_info() -> dict:
+    """探测本机可用于 ASR / OCR / 解码的 GPU 加速能力（零侵入、安全降级）。"""
+    nv_dirs = _register_nvidia_dll_dirs()
+    ct2_cuda = 0
+    if importlib.util.find_spec("ctranslate2"):
+        try:
+            import ctranslate2  # type: ignore
+            ct2_cuda = int(ctranslate2.get_cuda_device_count())
+        except Exception:
+            ct2_cuda = 0
+
+    def _has_dll(dll_name: str) -> bool:
+        if os.name != "nt":
+            return True
+        if shutil.which(dll_name):
+            return True
+        for d in nv_dirs:
+            if (Path(d) / dll_name).exists():
+                return True
+        return False
+
+    has_cublas12 = _has_dll("cublas64_12.dll")
+    has_cudnn9 = _has_dll("cudnn_ops64_9.dll") or _has_dll("cudnn64_9.dll")
+    ort_providers: List[str] = []
+    if importlib.util.find_spec("onnxruntime"):
+        try:
+            import onnxruntime as ort  # type: ignore
+            ort_providers = list(ort.get_available_providers())
+        except Exception:
+            ort_providers = []
+
+    hwaccels: List[str] = []
+    ffmpeg = find_cli_binary("ffmpeg")
+    if ffmpeg:
+        try:
+            pr = subprocess.run([ffmpeg, "-hide_banner", "-hwaccels"], capture_output=True, text=True, timeout=6)
+            for line in (pr.stdout or "").splitlines():
+                ln = line.strip()
+                if ln and not ln.lower().startswith("hardware acceleration"):
+                    hwaccels.append(ln)
+        except Exception:
+            pass
+
+    return {
+        "ctranslate2_cuda_devices": ct2_cuda,
+        "cublas_cu12_available": has_cublas12,
+        "cudnn_cu12_available": has_cudnn9,
+        "asr_cuda_ready": bool(ct2_cuda > 0 and has_cublas12),
+        "onnxruntime_providers": ort_providers,
+        "ocr_gpu_ready": any(p in ort_providers for p in ("CUDAExecutionProvider", "DmlExecutionProvider")),
+        "ffmpeg_hwaccels": hwaccels,
+    }
+
+
+def find_cli_binary(name: str) -> Optional[str]:
+    """查找外部命令行工具；Windows 下在当前进程 PATH 未命中时兜底读取用户/系统注册表 PATH。"""
+    found = shutil.which(name)
+    if found:
+        _BINARY_CACHE[name] = found
+        return found
+    cached = _BINARY_CACHE.get(name)
+    if cached and Path(cached).exists():
+        return cached
+    if os.name == "nt":
+        extra_dirs: List[str] = []
+        try:
+            import winreg  # type: ignore
+            for root, subkey in (
+                (winreg.HKEY_CURRENT_USER, r"Environment"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+            ):
+                try:
+                    with winreg.OpenKey(root, subkey) as key:
+                        raw_path, _ = winreg.QueryValueEx(key, "Path")
+                    for entry in str(raw_path).split(";"):
+                        entry = os.path.expandvars(entry.strip().strip('"'))
+                        if entry and entry not in extra_dirs:
+                            extra_dirs.append(entry)
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        try:
+            import sysconfig
+            user_scripts = sysconfig.get_path("scripts", "nt_user")
+            if user_scripts and user_scripts not in extra_dirs:
+                extra_dirs.append(user_scripts)
+        except Exception:
+            pass
+        if extra_dirs:
+            found = shutil.which(name, path=os.pathsep.join(extra_dirs))
+            if found:
+                _BINARY_CACHE[name] = found
+                return found
+    return None
+
+
+def check_environment() -> dict:
+    """检测内置与可选增强组件状态"""
+    def has_mod(name: str) -> bool:
+        return bool(importlib.util.find_spec(name))
+
+    win_ocr = os.name == "nt"
+    win_audio = os.name == "nt"
+    status = {
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+        "core": {
+            "opencv": has_mod("cv2"),
+            "numpy": has_mod("numpy"),
+            "pillow": has_mod("PIL"),
+            "matplotlib": has_mod("matplotlib"),
+            "onnxruntime": has_mod("onnxruntime"),
+        },
+        "native_windows_zero_dep": {
+            "windows_ocr": win_ocr,
+            "windows_media_transcoder_audio": win_audio,
+        },
+        "gpu_acceleration": detect_gpu_info(),
+        "optional_enhancers": {
+            "rapidocr_onnxruntime": {
+                "installed": has_mod("rapidocr_onnxruntime"),
+                "benefit": "复杂花字/描边硬字幕 OCR 准确率大幅提升",
+                "install": "pip install rapidocr_onnxruntime",
+            },
+            "faster_whisper": {
+                "installed": has_mod("faster_whisper"),
+                "benefit": "无字幕视频本地离线高精度语音转文字 (ASR)",
+                "install": "pip install faster-whisper",
+            },
+            "funasr_onnx": {
+                "installed": has_mod("funasr_onnx"),
+                "benefit": "阿里 SenseVoice ONNX 本地高速语音转文字 + 情绪/笑声标签",
+                "install": "pip install funasr-onnx",
+            },
+            "open_clip": {
+                "installed": has_mod("open_clip"),
+                "benefit": "启用 --query 时进行视觉语义按问题定向抽帧 (CLIP)",
+                "install": "pip install open_clip_torch",
+            },
+            "ffmpeg": {
+                "installed": bool(find_cli_binary("ffmpeg")),
+                "benefit": "无损抽取 MP4/MKV 内封软字幕流 + 跨平台音轨解码",
+                "install": "winget install Gyan.FFmpeg",
+            },
+            "yt-dlp": {
+                "installed": bool(find_cli_binary("yt-dlp")),
+                "benefit": "直接传入 B站/抖音/YouTube 链接并优先拉取官方字幕",
+                "install": "pip install yt-dlp",
+            },
+            "pyav": {
+                "installed": has_mod("av"),
+                "benefit": "备用音视频高速解码后端",
+                "install": "pip install av",
+            },
+        },
+    }
+    return status
+
+
+def sanitize_fps(fps: Optional[float], default: float = 25.0) -> float:
+    """规范化异常 FPS 元数据（过滤 None / NaN / Inf / <=0.1 / >240）"""
+    if fps is None:
+        return default
+    try:
+        val = float(fps)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val <= 0.1 or val > 240.0:
+        return default
+    return val
+
+
+def parse_subtitle_band(spec: str) -> Tuple[float, float]:
+    """解析并校验 --subtitle-band y1,y2 参数"""
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"--subtitle-band 格式无效: '{spec}'，应为 'y1,y2'（例如 0.58,0.82）。")
+    try:
+        y1, y2 = float(parts[0]), float(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"--subtitle-band 数值无效: '{spec}'，请传入 0~1 之间的小数。") from exc
+    if not (math.isfinite(y1) and math.isfinite(y2)) or not (0.0 <= y1 < y2 <= 1.0):
+        raise ValueError(f"--subtitle-band 范围无效: ({y1}, {y2})，必须满足 0.0 <= y1 < y2 <= 1.0。")
+    if y2 - y1 < 0.04:
+        raise ValueError(f"--subtitle-band 高度过窄: {y2 - y1:.3f}，至少应 >= 0.04。")
+    return (round(y1, 4), round(y2, 4))
+
+
+def parse_timecode(spec: str | float | int) -> float:
+    """解析秒数或 HH:MM:SS(.ms) / MM:SS(.ms) 时间字符串为非负浮点秒数。"""
+    if isinstance(spec, (int, float)):
+        val = float(spec)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"时间值无效: {spec}")
+        return val
+    s = str(spec).strip()
+    if not s:
+        raise ValueError("时间值不能为空。")
+    if ":" not in s:
+        try:
+            val = float(s)
+        except ValueError as exc:
+            raise ValueError(f"无法解析时间 '{spec}'，支持秒数（如 95.5）或 MM:SS / HH:MM:SS。") from exc
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"时间值必须 >= 0，当前为: '{spec}'")
+        return val
+    parts = s.split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"时间格式无效: '{spec}'，应为 MM:SS 或 HH:MM:SS。")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"时间格式含非数字: '{spec}'") from exc
+    if any((not math.isfinite(x)) or x < 0 for x in nums):
+        raise ValueError(f"时间各分量必须 >= 0: '{spec}'")
+    if len(nums) == 2:
+        return nums[0] * 60.0 + nums[1]
+    return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+
+
+def compute_dynamic_sample_fps(
+    span_duration: float,
+    preset: PresetConfig,
+    explicit_fps: Optional[float] = None,
+) -> float:
+    """
+    按有效处理时长连续平滑计算扫描帧率（基于对数空间分段线性插值，避免硬阈值一刀切）：
+    - 若用户显式传入 --sample-fps，直接尊重
+    - <= 45s 短视频/局部 --range 保持预设高采样率
+    - 中长视频平滑衰减至 0.35 FPS（2 小时仅约 ~2500 帧）
+    """
+    if explicit_fps is not None:
+        return float(explicit_fps)
+    dur = max(0.0, float(span_duration))
+    if preset.name == "slides":
+        if dur <= 60.0:
+            return 1.2
+        knots = [(60.0, 1.2), (300.0, 0.75), (1200.0, 0.45), (3600.0, 0.28), (10800.0, 0.20)]
+    else:
+        base = float(preset.sample_fps)
+        if dur <= 45.0:
+            return base
+        knots = [
+            (45.0, base),
+            (180.0, min(base, 5.0)),
+            (900.0, min(base, 1.8)),
+            (3600.0, min(base, 0.65)),
+            (10800.0, min(base, 0.35)),
+        ]
+    for (d0, f0), (d1, f1) in zip(knots[:-1], knots[1:]):
+        if dur <= d1:
+            t = (math.log1p(dur) - math.log1p(d0)) / max(1e-6, math.log1p(d1) - math.log1p(d0))
+            return round(f0 + (f1 - f0) * t, 2)
+    return round(knots[-1][1], 2)
+
+
+def compute_dynamic_ocr_max_windows(content_duration: float) -> int:
+    """按有效时长对数平滑缩放硬字幕 OCR 窗口预算（不再固定 65 窗一刀切）。"""
+    dur = max(0.0, float(content_duration))
+    val = 45.0 + 18.0 * math.log1p(dur / 30.0)
+    return int(round(max(45.0, min(180.0, val))))
+
+
+def compute_dynamic_chapter_count(content_duration: float) -> int:
+    """按有效时长平方根平滑计算长视频章节数（4 ~ 24 章）。"""
+    dur = max(1.0, float(content_duration))
+    return int(max(4, min(24, round(math.sqrt(dur / 28.0)))))
+
+
+def resolve_effective_mode(
+    requested_mode: str,
+    content_duration: float,
+    total_cuts: int,
+    cues_count: int,
+    preset_name: str,
+    has_range: bool,
+) -> str:
+    """
+    结合时长与信息密度（切镜数、字幕量）平滑决定输出模式（digest vs index），避免机械一刀切。
+    - 局部 --range 下钻或 slides 翻页模式默认走 digest
+    - 长且信息密集的视频自动先输出 index 章节总览，再按需 --range 下钻
+    """
+    if requested_mode in ("digest", "index"):
+        return requested_mode
+    if has_range or preset_name == "slides":
+        return "digest"
+    if content_duration >= 900.0:
+        return "index"
+    if content_duration >= 360.0:
+        complexity = (content_duration / 600.0) + 0.35 * (total_cuts / 45.0) + 0.25 * (cues_count / 60.0)
+        if complexity >= 1.15:
+            return "index"
+    return "digest"
+
+
+def format_timestamp(seconds: float, include_ms: bool = True) -> str:
+    val = float(seconds)
+    if not math.isfinite(val):
+        val = 0.0
+    total_ms = int(round(max(0.0, val) * 1000.0))
+    total_secs, ms = divmod(total_ms, 1000)
+    hours, rem = divmod(total_secs, 3600)
+    minutes, secs = divmod(rem, 60)
+    base = f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours > 0 else f"{minutes:02d}:{secs:02d}"
+    return f"{base}.{ms:03d}" if include_ms else base
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    val = float(seconds)
+    if not math.isfinite(val):
+        val = 0.0
+    total_ms = int(round(max(0.0, val) * 1000.0))
+    total_secs, ms = divmod(total_ms, 1000)
+    hours, rem = divmod(total_secs, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def safe_ts_slug(seconds: float) -> str:
+    s = format_timestamp(seconds, include_ms=True)
+    parts = s.split(":")
+    if len(parts) == 3:
+        return f"{parts[0]}h{parts[1]}m{parts[2].replace('.', 's')}ms"
+    return f"{parts[0]}m{parts[1].replace('.', 's')}ms"
+
+
+def load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\Deng.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def imwrite_unicode(path: Path, img: np.ndarray, quality: int = 90) -> bool:
+    ext = path.suffix.lower() or ".jpg"
+    params = [cv2.IMWRITE_JPEG_QUALITY, quality] if ext in (".jpg", ".jpeg") else []
+    ok, buf = cv2.imencode(ext, img, params)
+    if not ok:
+        return False
+    buf.tofile(str(path))
+    return True
+
+
+def extract_query_terms(query: str) -> List[str]:
+    """零依赖提取中英文查询关键词（优先保留各完整词段，再轮询补充 2-gram，避免长词挤占名额）"""
+    if not query or not query.strip():
+        return []
+    primary: List[str] = []
+    bigram_groups: List[List[str]] = []
+
+    def add_unique(dst: List[str], tok: str) -> None:
+        if tok and tok not in QUERY_STOPWORDS and tok not in dst:
+            dst.append(tok)
+
+    # 英文/数字词
+    for tok in re.findall(r"[A-Za-z0-9_]{2,}", query.lower()):
+        add_unique(primary, tok)
+
+    # 中文片段（先按常见连接/语气虚词切分，再去双字停用词）
+    cn_stopwords = sorted(
+        [sw for sw in QUERY_STOPWORDS if re.fullmatch(r"[\u4e00-\u9fff]+", sw)],
+        key=len,
+        reverse=True,
+    )
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", query):
+        cleaned = seg
+        for sw in cn_stopwords:
+            cleaned = cleaned.replace(sw, " ")
+        cleaned = re.sub(r"[和与及跟或的了吗呢吧啊呀嘛哦]", " ", cleaned)
+        for piece in cleaned.split():
+            piece = re.sub(r"^(?:是|有|在|为|把|被|给)+|(?:是|有|在|为)+$", "", piece)
+            if len(piece) >= 2:
+                add_unique(primary, piece)
+            if len(piece) >= 4:
+                bgs = [
+                    piece[i:i + 2]
+                    for i in range(len(piece) - 1)
+                    if piece[i:i + 2] not in QUERY_STOPWORDS
+                ]
+                if bgs:
+                    bigram_groups.append(bgs)
+
+    terms = list(primary)
+    max_len = max((len(g) for g in bigram_groups), default=0)
+    for idx in range(max_len):
+        for g in bigram_groups:
+            if idx < len(g) and g[idx] not in terms:
+                terms.append(g[idx])
+                if len(terms) >= 16:
+                    return terms
+    return terms[:16]
+
+
+def probe_video_meta(video_path: Path) -> dict:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频文件: {video_path}")
+    fps = sanitize_fps(cap.get(cv2.CAP_PROP_FPS))
+    raw_total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    total = int(raw_total) if (raw_total is not None and math.isfinite(raw_total) and raw_total > 0) else 0
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    if w <= 0 or h <= 0:
+        ok, frm = cap.read()
+        if ok and frm is not None and frm.size > 0:
+            h, w = frm.shape[:2]
+    cap.release()
+    return {
+        "native_fps": fps,
+        "total_frames": total,
+        "width": w,
+        "height": h,
+        "duration": total / fps if total > 0 else 0.0,
+        "is_vertical": h > w * 1.05,
+    }
+
+
+def resolve_preset(preset_name: str, meta: dict, span_duration: Optional[float] = None) -> PresetConfig:
+    if preset_name in PRESETS:
+        return PRESETS[preset_name]
+    eff_dur = float(span_duration) if (span_duration is not None and span_duration > 0) else float(meta.get("duration", 0.0))
+    if meta["is_vertical"] and eff_dur <= 300.0:
+        return PRESETS["short"]
+    if eff_dur <= 180.0:
+        return PRESETS["short"]
+    if eff_dur > 600.0:
+        return PRESETS["long"]
+    return PRESETS["vlog"]
+
+
+def choose_optimal_grid_layout(
+    frame_w: int,
+    frame_h: int,
+    available_samples: int,
+    grid_spec: str = "auto",
+) -> Tuple[int, int]:
+    if grid_spec != "auto":
+        r_s, c_s = grid_spec.lower().split("x")
+        r, c = max(1, int(r_s)), max(1, int(c_s))
+        if available_samples < r * c and r * c > 4:
+            return (2, 2) if frame_w >= frame_h else (1, 4)
+        return r, c
+
+    aspect = frame_w / max(1, frame_h)
+    if aspect < 0.78:
+        if available_samples >= 8:
+            return (2, 4)
+        if available_samples >= 6:
+            return (2, 3)
+        return (1, min(4, max(2, available_samples)))
+    if aspect < 1.25:
+        if available_samples >= 9:
+            return (3, 3)
+        if available_samples >= 6:
+            return (2, 3)
+        return (2, 2)
+    if available_samples >= 9:
+        return (3, 3)
+    if available_samples >= 6:
+        return (3, 2)
+    return (2, 2)
+
+
+def compute_block_hsv_hist(
+    bgr_small: np.ndarray,
+    grid: Tuple[int, int] = (3, 3),
+    mask_bands: Sequence[Tuple[float, float]] = (),
+) -> np.ndarray:
+    hsv = cv2.cvtColor(bgr_small, cv2.COLOR_BGR2HSV)
+    h, w = hsv.shape[:2]
+    valid_mask = np.full((h, w), 255, dtype=np.uint8)
+    for y1_r, y2_r in mask_bands:
+        valid_mask[max(0, int(h * y1_r)):min(h, int(h * y2_r)), :] = 0
+
+    gh, gw = grid
+    feats = []
+    for r in range(gh):
+        for c in range(gw):
+            ys, ye = r * h // gh, (r + 1) * h // gh
+            xs, xe = c * w // gw, (c + 1) * w // gw
+            patch = hsv[ys:ye, xs:xe]
+            pmask = valid_mask[ys:ye, xs:xe]
+            if cv2.countNonZero(pmask) < 16:
+                pmask = None
+            hist = cv2.calcHist([patch], [0, 1], pmask, [12, 8], [0, 180, 0, 256])
+            cv2.normalize(hist, hist)
+            feats.append(hist.flatten())
+    return np.concatenate(feats)
+
+
+def hist_distance(h1: np.ndarray, h2: np.ndarray) -> float:
+    return float(np.linalg.norm(h1 - h2)) / math.sqrt(9.0 * 2.0)
+
+
+# ============================================================================
+# 可选 URL 拉取（yt-dlp：优先复用平台官方字幕）
+# ============================================================================
+
+def download_video_url(url: str, target_dir: Path) -> Path:
+    ytdlp = find_cli_binary("yt-dlp")
+    if not ytdlp:
+        raise RuntimeError(
+            "检测到网页链接输入，但系统未安装 yt-dlp。请先运行 `pip install yt-dlp` 后重试。"
+        )
+    dl_dir = target_dir / "_downloaded"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    out_tpl = str(dl_dir / "%(id)s.%(ext)s")
+    cmd = [
+        ytdlp,
+        "--no-playlist",
+        "-f", "best[ext=mp4][height<=1080]/best[ext=mp4]/best",
+        "--write-subs", "--write-auto-subs",
+        "--sub-langs", "zh.*,zh-Hans,zh-CN,en.*",
+        "--convert-subs", "srt",
+        "-o", out_tpl,
+        url,
+    ]
+    log_info(f"[下载] 正在通过 yt-dlp 拉取视频与官方字幕: {url} ...")
+    subprocess.run(cmd, check=True, timeout=300, stdout=subprocess.DEVNULL if _LOG_TO_STDERR else None)
+    vids = sorted(
+        [p for p in dl_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not vids:
+        raise RuntimeError("yt-dlp 执行完成，但未找到下载的视频文件。")
+    return vids[0]
+
+
+# ============================================================================
+# 音频通道：零依赖音轨提取 + RMS/Onset 高能波峰检测 + 可选本地 ASR
+# ============================================================================
+
+def _trim_wav_inplace(wav_path: Path, start_sec: float, end_sec: Optional[float]) -> bool:
+    """按 [start_sec, end_sec] 裁剪 16-bit PCM WAV（就地替换，低内存分块复制）。"""
+    try:
+        tmp_out = wav_path.with_suffix(".trim.wav")
+        with wave.open(str(wav_path), "rb") as src:
+            sr = src.getframerate() or 16000
+            ch = src.getnchannels() or 1
+            sw = src.getsampwidth()
+            total = src.getnframes()
+            s_frm = max(0, min(total, int(round(max(0.0, start_sec) * sr))))
+            e_frm = total if end_sec is None else max(s_frm, min(total, int(round(max(0.0, end_sec) * sr))))
+            if e_frm <= s_frm:
+                return False
+            src.setpos(s_frm)
+            rem = e_frm - s_frm
+            with wave.open(str(tmp_out), "wb") as dst:
+                dst.setnchannels(ch)
+                dst.setsampwidth(sw)
+                dst.setframerate(sr)
+                chunk_frames = sr * 30
+                while rem > 0:
+                    data = src.readframes(min(chunk_frames, rem))
+                    if not data:
+                        break
+                    dst.writeframes(data)
+                    rem -= len(data) // max(1, ch * sw)
+        if tmp_out.exists() and tmp_out.stat().st_size > 1024:
+            tmp_out.replace(wav_path)
+            return True
+        tmp_out.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
+def extract_audio_wav(
+    video_path: Path,
+    out_wav: Path,
+    scratch_dir: Path,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    duration_hint: float = 0.0,
+) -> Tuple[bool, str]:
+    """
+    从视频提取 16kHz 单声道 16-bit PCM WAV（支持 --range 区间裁剪与随视频时长动态放大的超时）：
+    1. ffmpeg（如已安装）
+    2. PyAV（如已安装，流式写入 WAV 不占全片内存）
+    3. Windows 原生 WinRT MediaTranscoder（零第三方依赖！）
+    """
+    has_start = start_sec is not None and start_sec > 0.01
+    has_end = end_sec is not None and end_sec > 0.0
+    span_hint = max(0.0, (end_sec - (start_sec or 0.0)) if (has_end and end_sec is not None) else duration_hint)
+    dyn_timeout = max(90, min(1800, int(round(span_hint * 0.45 + 90.0))))
+
+    ffmpeg = find_cli_binary("ffmpeg")
+    if ffmpeg:
+        try:
+            cmd = [ffmpeg, "-y", "-v", "error"]
+            if has_start:
+                cmd.extend(["-ss", f"{float(start_sec):.3f}"])
+            cmd.extend(["-i", str(video_path)])
+            if has_end:
+                dur_arg = max(0.1, float(end_sec) - (float(start_sec) if has_start else 0.0))
+                cmd.extend(["-t", f"{dur_arg:.3f}"])
+            cmd.extend(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(out_wav)])
+            subprocess.run(cmd, capture_output=True, timeout=dyn_timeout, check=True)
+            if out_wav.exists() and out_wav.stat().st_size > 1024:
+                return True, "ffmpeg"
+        except Exception:
+            pass
+
+    if importlib.util.find_spec("av"):
+        try:
+            import av  # type: ignore
+            with av.open(str(video_path)) as container:
+                if container.streams.audio:
+                    astream = container.streams.audio[0]
+                    if has_start and astream.time_base is not None:
+                        try:
+                            seek_ts = int(max(0.0, float(start_sec) - 0.5) / float(astream.time_base))
+                            container.seek(seek_ts, stream=astream, backward=True)
+                        except Exception:
+                            pass
+                    resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=16000)
+                    wrote_samples = 0
+                    s_bound = float(start_sec) if has_start else 0.0
+                    e_bound = float(end_sec) if has_end else float("inf")
+                    with wave.open(str(out_wav), "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(16000)
+                        for frame in container.decode(audio=0):
+                            ft = float(frame.pts * frame.time_base) if (frame.pts is not None and frame.time_base is not None) else None
+                            if ft is not None:
+                                fdur = (frame.samples / float(frame.sample_rate)) if (frame.sample_rate and frame.samples) else 0.0
+                                if has_start and ft + fdur < s_bound:
+                                    continue
+                                if has_end and ft > e_bound:
+                                    break
+                            for rf in resampler.resample(frame):
+                                # 使用 to_ndarray() 避免 planes[0] 行对齐 padding 字节拉长音频时长
+                                arr = rf.to_ndarray().reshape(-1).astype("<i2", copy=False)
+                                if arr.size > 0:
+                                    wf.writeframes(arr.tobytes())
+                                    wrote_samples += int(arr.size)
+                        for rf in resampler.resample(None):
+                            arr = rf.to_ndarray().reshape(-1).astype("<i2", copy=False)
+                            if arr.size > 0:
+                                wf.writeframes(arr.tobytes())
+                                wrote_samples += int(arr.size)
+                    if wrote_samples > 512 and out_wav.exists() and out_wav.stat().st_size > 1024:
+                        return True, "PyAV"
+                    out_wav.unlink(missing_ok=True)
+        except Exception:
+            out_wav.unlink(missing_ok=True)
+
+    if os.name == "nt":
+        ps_file = scratch_dir / "_extract_audio_winrt.ps1"
+        in_esc = str(video_path).replace("'", "''")
+        out_esc = str(out_wav).replace("'", "''")
+        winrt_timeout = max(120, min(1800, int(round(max(duration_hint, span_hint) * 0.6 + 120.0))))
+        ps_code = f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Media.Transcoding.MediaTranscoder,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Media.Transcoding.PrepareTranscodeResult,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Media.MediaProperties.MediaEncodingProfile,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Media.MediaProperties.AudioEncodingQuality,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Media.MediaProperties.AudioEncodingProperties,Windows.Foundation,ContentType=WindowsRuntime]
+
+$asTaskOp = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0]
+$asTaskProg = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncActionWithProgress`1'
+}})[0]
+
+function AwaitOp($t, $rt) {{
+    $nt = $asTaskOp.MakeGenericMethod($rt).Invoke($null, @($t))
+    $nt.Wait(-1) | Out-Null
+    return $nt.Result
+}}
+function AwaitActProg($t) {{
+    $nt = $asTaskProg.MakeGenericMethod([double]).Invoke($null, @($t))
+    $nt.Wait(-1) | Out-Null
+}}
+
+$inFs = [System.IO.File]::OpenRead('{in_esc}')
+$outFs = [System.IO.File]::Create('{out_esc}')
+try {{
+    $inStream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($inFs)
+    $outStream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($outFs)
+    $profile = [Windows.Media.MediaProperties.MediaEncodingProfile]::CreateWav([Windows.Media.MediaProperties.AudioEncodingQuality]::Low)
+    $profile.Audio = [Windows.Media.MediaProperties.AudioEncodingProperties]::CreatePcm(16000, 1, 16)
+    $tc = New-Object Windows.Media.Transcoding.MediaTranscoder
+    $prep = AwaitOp ($tc.PrepareStreamTranscodeAsync($inStream, $outStream, $profile)) ([Windows.Media.Transcoding.PrepareTranscodeResult])
+    if ($prep.CanTranscode) {{
+        AwaitActProg ($prep.TranscodeAsync())
+    }}
+}} finally {{
+    $inFs.Dispose()
+    $outFs.Dispose()
+}}
+"""
+        try:
+            ps_file.write_text(ps_code, encoding="utf-8-sig")
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_file)],
+                capture_output=True, timeout=winrt_timeout, check=False,
+            )
+            if out_wav.exists() and out_wav.stat().st_size > 1024:
+                if has_start or has_end:
+                    _trim_wav_inplace(out_wav, float(start_sec or 0.0), end_sec)
+                if out_wav.exists() and out_wav.stat().st_size > 1024:
+                    return True, "Windows MediaTranscoder"
+        except Exception:
+            pass
+        finally:
+            if ps_file.exists():
+                ps_file.unlink(missing_ok=True)
+
+    return False, ""
+
+
+def analyze_audio_wav(
+    wav_path: Path,
+    backend: str,
+    max_time: float,
+    time_offset: float = 0.0,
+) -> AudioAnalysis:
+    """
+    流式分块计算 0.1s 粒度 RMS 音量包络、短时突增波峰 (Onset) 与 VAD 静音停顿区间。
+    每次仅读取 60 秒 PCM（< 4MB 内存），轻松支持数小时长视频。
+    """
+    rms_chunks: List[np.ndarray] = []
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate() or 16000
+            ch = wf.getnchannels() or 1
+            sw = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            if sw != 2 or total_frames < int(sr * 0.3):
+                return AudioAnalysis()
+            dur = total_frames / float(sr)
+            rel_max = max(0.0, max_time - time_offset) if max_time > time_offset else (max_time if time_offset <= 0 else dur)
+            usable_frames = min(total_frames, int(round(rel_max * sr))) if (max_time > 0 and rel_max > 0) else total_frames
+            hop = max(1, int(round(sr * 0.10)))  # 0.1s 步长
+            bins_per_chunk = 600  # 60 秒/块
+            frames_per_chunk = hop * bins_per_chunk
+            rem = usable_frames
+            carry = np.empty(0, dtype=np.float32)
+            while rem > 0:
+                to_read = min(frames_per_chunk, rem)
+                raw = wf.readframes(to_read)
+                if not raw:
+                    break
+                arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                if ch > 1:
+                    valid = (arr.size // ch) * ch
+                    arr = arr[:valid].reshape(-1, ch).mean(axis=1)
+                rem -= arr.size
+                if carry.size > 0:
+                    arr = np.concatenate([carry, arr])
+                n_b = arr.size // hop
+                if n_b > 0:
+                    blk = arr[:n_b * hop].reshape(n_b, hop)
+                    rms_chunks.append(np.sqrt(np.mean(blk * blk, axis=1) + 1e-12).astype(np.float32))
+                carry = arr[n_b * hop:]
+    except Exception:
+        return AudioAnalysis()
+
+    if not rms_chunks:
+        return AudioAnalysis()
+    rms = np.concatenate(rms_chunks)
+    n_bins = int(rms.size)
+    if n_bins < 4:
+        return AudioAnalysis()
+
+    mean_rms = float(np.mean(rms))
+    p95 = float(np.percentile(rms, 95))
+    if p95 < 0.008:
+        # 几乎纯静音音轨
+        return AudioAnalysis(has_audio=False, backend=backend, duration=round(dur, 2))
+
+    rms_norm = np.clip(rms / max(1e-6, p95), 0.0, 1.4)
+    active_thresh = max(0.012, mean_rms * 0.45)
+    active_ratio = float(np.mean(rms > active_thresh))
+
+    # 向量化计算短时突增 Onset：当前 0.2s 均值 - 前 0.6s 局部基线
+    csum = np.concatenate([np.zeros(1, dtype=np.float64), np.cumsum(rms_norm, dtype=np.float64)])
+    idx_arr = np.arange(n_bins)
+    cur_end = np.minimum(n_bins, idx_arr + 2)
+    prev_start = np.maximum(0, idx_arr - 6)
+    cur_mean = (csum[cur_end] - csum[idx_arr]) / np.maximum(1, cur_end - idx_arr)
+    prev_mean = (csum[idx_arr] - csum[prev_start]) / np.maximum(1, idx_arr - prev_start)
+    onset = np.maximum(0.0, cur_mean - prev_mean).astype(np.float32)
+    onset[:2] = 0.0
+
+    # 非极大值抑制提取独立音频高能波峰（上限随有效时长平滑缩放：短视频 <=8，长视频 <=24）
+    max_peaks = max(8, min(24, int(round(6.0 + 2.5 * math.log1p(max(0.0, dur) / 60.0)))))
+    min_gap_bins = max(16, int(round(min(8.0, max(1.6, dur / (max_peaks * 3.5))) * 10)))
+    onset_thresh = max(0.28, float(np.median(onset) + 1.8 * np.std(onset)))
+    raw_peaks: List[Tuple[float, int]] = []
+    for i in range(2, n_bins - 1):
+        if onset[i] >= onset_thresh and rms_norm[i] >= 0.45:
+            if onset[i] >= onset[i - 1] and onset[i] >= onset[i + 1]:
+                raw_peaks.append((float(onset[i]), i))
+    raw_peaks.sort(reverse=True)
+
+    peaks: List[AudioPeak] = []
+    chosen_bins: List[int] = []
+    for val, bi in raw_peaks:
+        if any(abs(bi - cb) < min_gap_bins for cb in chosen_bins):
+            continue
+        chosen_bins.append(bi)
+        lbl = "强音量爆发" if val >= 0.55 else "音量突增"
+        peaks.append(AudioPeak(
+            timestamp=round(time_offset + bi * 0.10, 2),
+            rms=round(float(rms_norm[bi]), 3),
+            onset=round(val, 3),
+            label=lbl,
+        ))
+        if len(peaks) >= max_peaks:
+            break
+    peaks.sort(key=lambda p: p.timestamp)
+
+    # 轻量 VAD 静音停顿检测（连续 >= 0.7s 低能量谷值，供章节边界对齐）
+    silence_thresh = max(0.008, min(active_thresh * 0.85, float(np.percentile(rms, 22)) * 1.15))
+    is_silent = rms <= silence_thresh
+    silence_gaps: List[Tuple[float, float]] = []
+    si = 0
+    while si < n_bins:
+        if is_silent[si]:
+            sj = si
+            while sj + 1 < n_bins and is_silent[sj + 1]:
+                sj += 1
+            if (sj - si + 1) >= 7:  # >= 0.7s
+                silence_gaps.append((round(time_offset + si * 0.10, 2), round(time_offset + (sj + 1) * 0.10, 2)))
+            si = sj + 1
+        else:
+            si += 1
+
+    # 超长视频对用于绘图的曲线序列温和降采样（<= 2400 点），降低内存与绘图耗时
+    if n_bins > 2400:
+        plot_idxs = np.linspace(0, n_bins - 1, 2400, dtype=int)
+        times_out = [round(time_offset + int(pi) * 0.10, 2) for pi in plot_idxs]
+        rms_out = [round(float(rms_norm[int(pi)]), 4) for pi in plot_idxs]
+    else:
+        times_out = [round(time_offset + i * 0.10, 2) for i in range(n_bins)]
+        rms_out = [round(float(v), 4) for v in rms_norm]
+
+    return AudioAnalysis(
+        has_audio=True,
+        backend=backend,
+        duration=round(dur, 2),
+        mean_rms=round(mean_rms, 4),
+        active_ratio=round(active_ratio, 3),
+        times=times_out,
+        rms_norm=rms_out,
+        peaks=peaks,
+        silence_gaps=silence_gaps,
+    )
+
+
+def _load_wav_mono_float32_16k(wav_path: Path) -> Optional[np.ndarray]:
+    """用标准库读取 16-bit PCM WAV 并转为 16kHz 单声道 float32 数组（绕开 faster-whisper 与 PyAV 19+ 的 decode_audio 兼容问题）。"""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            if sw != 2 or nch <= 0 or sr <= 0 or nframes <= 0:
+                return None
+            raw = wf.readframes(nframes)
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        if nch > 1:
+            valid = (len(samples) // nch) * nch
+            if valid <= 0:
+                return None
+            samples = samples[:valid].reshape(-1, nch).mean(axis=1)
+        if sr != 16000 and len(samples) > 1:
+            target_len = max(1, int(round(len(samples) * (16000.0 / float(sr)))))
+            src_x = np.linspace(0.0, 1.0, num=len(samples), endpoint=False)
+            dst_x = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+            samples = np.interp(dst_x, src_x, samples).astype(np.float32)
+        return np.ascontiguousarray(samples, dtype=np.float32)
+    except Exception:
+        return None
+
+
+def _load_faster_whisper_model(model_name: str, dev: str, compute_type: str) -> object:
+    """优先从本地 HF 缓存加载 WhisperModel（免去每次联网校验耗时），未命中再联网下载。"""
+    from faster_whisper import WhisperModel  # type: ignore
+    cache_key = (model_name, f"{dev}:{compute_type}")
+    cached = _FASTER_WHISPER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        model = WhisperModel(model_name, device=dev, compute_type=compute_type, local_files_only=True)
+    except Exception:
+        log_info(f"      [ASR] 本地未缓存 faster-whisper ({model_name})，正在首次下载模型 ...")
+        model = WhisperModel(model_name, device=dev, compute_type=compute_type)
+    _FASTER_WHISPER_CACHE[cache_key] = model
+    return model
+
+
+def try_local_asr(
+    wav_path: Path,
+    max_time: float,
+    lang: str = "zh",
+    device: str = "auto",
+    asr_model: str = "small",
+    time_offset: float = 0.0,
+) -> Tuple[List[SubtitleCue], str]:
+    """
+    可选本地离线 ASR（自动检测 GPU 加速、优先本地缓存秒开、异常平滑回退 CPU）：
+    1. faster_whisper (优先 CUDA float16，无 CUDA 自动降级 CPU int8)
+    2. openai whisper
+    3. funasr_onnx (SenseVoiceSmall)
+    """
+    if importlib.util.find_spec("faster_whisper"):
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        _register_nvidia_dll_dirs()
+        audio_input = _load_wav_mono_float32_16k(wav_path)
+        transcribe_kwargs: Dict[str, object] = {
+            "language": lang if lang != "auto" else None,
+            "vad_filter": True,
+        }
+        if lang == "zh":
+            transcribe_kwargs["initial_prompt"] = "以下是普通话简体中文口播内容。"
+
+        candidates: List[Tuple[str, str]] = []
+        if device in ("auto", "cuda"):
+            gpu_ok = False
+            try:
+                import ctranslate2  # type: ignore
+                gpu_ok = int(ctranslate2.get_cuda_device_count()) > 0
+            except Exception:
+                gpu_ok = False
+            if gpu_ok:
+                candidates.append(("cuda", "float16"))
+        candidates.append(("cpu", "int8"))
+
+        for dev, ctype in candidates:
+            try:
+                tag = f"{dev.upper()} {ctype}"
+                cached_hit = (asr_model, f"{dev}:{ctype}") in _FASTER_WHISPER_CACHE
+                verb = "复用" if cached_hit else "调用"
+                log_info(f"      [ASR] {verb} faster-whisper ({asr_model}, {tag}) 转写音轨 ...")
+                model = _load_faster_whisper_model(asr_model, dev, ctype)
+                segments, _ = model.transcribe(  # type: ignore[attr-defined]
+                    audio_input if audio_input is not None else str(wav_path),
+                    **transcribe_kwargs,
+                )
+                cues = []
+                for s in segments:
+                    txt = s.text.strip()
+                    st = time_offset + float(s.start)
+                    et = min(time_offset + float(s.end), max_time) if max_time > time_offset else (time_offset + float(s.end))
+                    if txt and (max_time <= time_offset or st < max_time):
+                        cues.append(SubtitleCue(start=st, end=max(st + 0.05, et), text=txt))
+                if cues:
+                    return merge_duplicate_cues(cues), f"本地语音转写 (faster-whisper/{asr_model}, {tag})"
+                return [], ""
+            except Exception as exc:
+                _FASTER_WHISPER_CACHE.pop((asr_model, f"{dev}:{ctype}"), None)
+                if dev == "cuda":
+                    log_info(f"      [ASR] CUDA 执行失败，自动回退 CPU int8: {exc}")
+                    continue
+                log_info(f"      [ASR] faster-whisper 执行跳过: {exc}")
+
+    if importlib.util.find_spec("whisper"):
+        try:
+            import whisper  # type: ignore
+            w_dev = "cuda" if device == "cuda" else None
+            log_info("      [ASR] 调用 openai-whisper (base) 转写音轨 ...")
+            model = whisper.load_model("base", device=w_dev) if w_dev else whisper.load_model("base")
+            res = model.transcribe(str(wav_path), language=lang if lang != "auto" else None)
+            cues = [
+                SubtitleCue(
+                    start=time_offset + float(s["start"]),
+                    end=min(time_offset + float(s["end"]), max_time),
+                    text=str(s["text"]).strip(),
+                )
+                for s in (res.get("segments") or [])
+                if str(s.get("text", "")).strip() and (time_offset + float(s["start"])) < max_time
+            ]
+            if cues:
+                return merge_duplicate_cues(cues), "本地语音转写 (openai-whisper)"
+        except Exception as exc:
+            log_info(f"      [ASR] whisper 执行跳过: {exc}")
+
+    if importlib.util.find_spec("funasr_onnx"):
+        try:
+            from funasr_onnx import SenseVoiceSmall  # type: ignore
+            log_info("      [ASR] 调用 SenseVoiceSmall (funasr-onnx) 转写音轨 ...")
+            model = SenseVoiceSmall("iic/SenseVoiceSmall", quantize=True)
+            res = model(str(wav_path), language="auto")
+            text = re.sub(r"<\|[^|]+\|>", "", " ".join(map(str, res))).strip()
+            if text:
+                return [SubtitleCue(start=time_offset, end=max_time, text=text)], "本地语音转写 (SenseVoice ONNX)"
+        except Exception as exc:
+            log_info(f"      [ASR] funasr-onnx 执行跳过: {exc}")
+
+    return [], ""
+
+
+# ============================================================================
+# 第一阶段：低分辨率快速扫描 + 去片尾 + 自动字幕带 + 亚像素三帧差分
+# ============================================================================
+
+N_ROW_STRIPS = 40
+_KERNEL_OPEN_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+_KERNEL_CLOSE_5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+_KERNEL_DILATE_11 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+_KERNEL_DILATE_3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+
+
+@functools.lru_cache(maxsize=16)
+def _get_hann_window(w: int, h: int) -> np.ndarray:
+    return cv2.createHanningWindow((w, h), cv2.CV_32F)
+
+
+def _align_gray_with_mask(
+    src_gray: np.ndarray,
+    ref_gray: np.ndarray,
+    allow_affine: bool = True,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """
+    混合防抖对齐：
+    1. 优先极速亚像素 phaseCorrelate（纯平移，缓存 Hanning 窗）
+    2. 仅当平移后中心残差仍偏高时，自动触发稀疏光流 + RANSAC 4-DOF 相似变换（抗旋转/推拉缩放）
+       仅当内点占优、运镜幅度合理且残差显著下降时采纳，并返回有效像素掩码消除边缘条纹。
+    """
+    h, w = ref_gray.shape
+    hann = _get_hann_window(w, h)
+    (dx, dy), response = cv2.phaseCorrelate(src_gray.astype(np.float32), ref_gray.astype(np.float32), hann)
+    if response >= 0.12 and abs(dx) <= w * 0.22 and abs(dy) <= h * 0.22:
+        mat_t = np.float32([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+        trans_aligned = cv2.warpAffine(
+            src_gray, mat_t, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+    else:
+        trans_aligned = src_gray
+
+    if not allow_affine or h < 48 or w < 48:
+        return trans_aligned, None
+
+    py, px = max(4, int(h * 0.08)), max(4, int(w * 0.08))
+    trans_err = float(np.mean(cv2.absdiff(trans_aligned[py:h - py, px:w - px], ref_gray[py:h - py, px:w - px])))
+    if trans_err < 5.5:
+        return trans_aligned, None
+
+    pts_src = cv2.goodFeaturesToTrack(src_gray, maxCorners=80, qualityLevel=0.025, minDistance=10, blockSize=5)
+    if pts_src is None or len(pts_src) < 12:
+        return trans_aligned, None
+
+    pts_dst, status, _ = cv2.calcOpticalFlowPyrLK(
+        src_gray, ref_gray, pts_src, None,
+        winSize=(15, 15), maxLevel=3,
+        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
+    )
+    if pts_dst is None or status is None:
+        return trans_aligned, None
+
+    ok_mask = status.ravel() == 1
+    good_src = pts_src[ok_mask].reshape(-1, 2)
+    good_dst = pts_dst[ok_mask].reshape(-1, 2)
+    if len(good_src) < 12:
+        return trans_aligned, None
+
+    mat_a, inliers = cv2.estimateAffinePartial2D(
+        good_src, good_dst, method=cv2.RANSAC, ransacReprojThreshold=2.5, maxIters=500, confidence=0.98
+    )
+    if mat_a is None or inliers is None:
+        return trans_aligned, None
+
+    inlier_cnt = int(np.sum(inliers))
+    if inlier_cnt < 10 or (inlier_cnt / len(good_src)) < 0.50:
+        return trans_aligned, None
+
+    a00, a01, tx = float(mat_a[0, 0]), float(mat_a[0, 1]), float(mat_a[0, 2])
+    a10, a11, ty = float(mat_a[1, 0]), float(mat_a[1, 1]), float(mat_a[1, 2])
+    scale = math.hypot(a00, a10)
+    angle_deg = abs(math.degrees(math.atan2(a10, a00)))
+    shift = math.hypot(tx, ty)
+    if not (0.86 <= scale <= 1.16) or angle_deg > 14.0 or shift > max(w, h) * 0.28:
+        return trans_aligned, None
+
+    aff_aligned = cv2.warpAffine(
+        src_gray, mat_a, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+    )
+    valid_mask = cv2.warpAffine(
+        np.full((h, w), 255, dtype=np.uint8), mat_a, (w, h),
+        flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    valid_mask = cv2.erode(valid_mask, _KERNEL_OPEN_3)
+    inner_mask = valid_mask[py:h - py, px:w - px] > 0
+    if int(np.sum(inner_mask)) < int(0.55 * inner_mask.size):
+        return trans_aligned, None
+
+    aff_diff_inner = cv2.absdiff(aff_aligned[py:h - py, px:w - px], ref_gray[py:h - py, px:w - px])
+    aff_err = float(np.mean(aff_diff_inner[inner_mask]))
+    if aff_err < trans_err * 0.78 and (trans_err - aff_err) >= 1.5:
+        return aff_aligned, valid_mask
+    return trans_aligned, None
+
+
+def align_gray_subpixel(src_gray: np.ndarray, ref_gray: np.ndarray, allow_affine: bool = True) -> np.ndarray:
+    aligned, _ = _align_gray_with_mask(src_gray, ref_gray, allow_affine=allow_affine)
+    return aligned
+
+
+def compute_masked_absdiff(
+    gray_a: np.ndarray,
+    gray_b: np.ndarray,
+    ignore_bands: Sequence[Tuple[float, float]] = (),
+    allow_affine: bool = True,
+) -> np.ndarray:
+    aligned_a, valid_mask = _align_gray_with_mask(gray_a, gray_b, allow_affine=allow_affine)
+    diff = cv2.absdiff(cv2.GaussianBlur(aligned_a, (3, 3), 0), cv2.GaussianBlur(gray_b, (3, 3), 0))
+    if valid_mask is not None:
+        diff = cv2.bitwise_and(diff, valid_mask)
+    h, w = diff.shape
+    pad_x, pad_y = max(3, int(w * 0.05)), max(3, int(h * 0.05))
+    diff[:pad_y, :] = 0
+    diff[h - pad_y:, :] = 0
+    diff[:, :pad_x] = 0
+    diff[:, w - pad_x:] = 0
+    for y1_r, y2_r in ignore_bands:
+        diff[max(0, int(h * y1_r)):min(h, int(h * y2_r)), :] = 0
+    return cv2.morphologyEx(diff, cv2.MORPH_OPEN, _KERNEL_OPEN_3)
+
+
+def _frame_dark_white_ratios(bgr: np.ndarray) -> Tuple[float, float]:
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    dark_ratio = float(np.mean(hsv[:, :, 2] < 48))
+    white_ratio = float(np.mean((hsv[:, :, 2] > 238) & (hsv[:, :, 1] < 22)))
+    return dark_ratio, white_ratio
+
+
+def detect_platform_outro_cutoff(
+    raw_smalls: Sequence[np.ndarray],
+    raw_grays: Sequence[np.ndarray],
+    raw_times: Sequence[float],
+    scene_cut_thresh: float = 0.30,
+) -> Optional[int]:
+    """
+    自动检测抖音/快手/小红书/剪映等末尾纯暗黑/纯白静态引导片尾页：
+    - 路径 A：硬切进入的暗色/纯白静态片尾（带正文亮度保护，不误裁暗黑/夜景/纯白 PPT 正文）
+    - 路径 B：淡出（fade-out）进入的极暗/极白低纹理静态片尾
+    """
+    n = len(raw_smalls)
+    if n < 12:
+        return None
+    total_dur = raw_times[-1] - raw_times[0]
+    if total_dur < 4.5:
+        return None
+
+    # 抽样评估正文前半段亮度基线，防止误裁夜景或全白底 PPT 视频
+    body_end = max(4, int(n * 0.55))
+    body_idxs = np.linspace(0, body_end - 1, min(14, body_end), dtype=int)
+    body_darks, body_whites = [], []
+    for bi in body_idxs:
+        dr, wr = _frame_dark_white_ratios(raw_smalls[int(bi)])
+        body_darks.append(dr)
+        body_whites.append(wr)
+    body_dark_med = float(np.median(body_darks))
+    body_white_med = float(np.median(body_whites))
+
+    min_cut_t = max(3.0, raw_times[0] + total_dur * 0.55, raw_times[-1] - 6.5)
+    max_cut_t = raw_times[-1] - 0.8
+    if min_cut_t >= max_cut_t:
+        return None
+
+    # 路径 A：硬切进入的平台片尾
+    cand_cut: Optional[int] = None
+    prev_h = compute_block_hsv_hist(raw_smalls[-1])
+    for i in range(n - 2, 0, -1):
+        if raw_times[i] < min_cut_t - 0.5:
+            break
+        cur_h = compute_block_hsv_hist(raw_smalls[i])
+        if hist_distance(cur_h, prev_h) >= scene_cut_thresh:
+            if min_cut_t <= raw_times[i + 1] <= max_cut_t:
+                cand_cut = i + 1
+                break
+        prev_h = cur_h
+
+    if cand_cut is not None and n - cand_cut >= 4:
+        tail_start = min(n - 1, cand_cut + 2)
+        tail_grays = raw_grays[tail_start:]
+        is_static = True
+        if len(tail_grays) >= 2:
+            step_diffs = [float(np.mean(cv2.absdiff(tail_grays[k], tail_grays[k + 1]))) for k in range(len(tail_grays) - 1)]
+            if float(np.median(step_diffs)) > 2.8:
+                is_static = False
+        if is_static:
+            rep_bgr = raw_smalls[(tail_start + n - 1) // 2]
+            dark_ratio, white_ratio = _frame_dark_white_ratios(rep_bgr)
+            if dark_ratio >= 0.68 and body_dark_med < 0.55:
+                return cand_cut
+            if white_ratio >= 0.68 and body_white_med < 0.55:
+                return cand_cut
+
+    # 路径 B：淡出（fade-out）进入的极暗/极白低纹理静态片尾
+    end_t = raw_times[-1]
+    stable_start = n - 1
+    while stable_start > 0 and (end_t - raw_times[stable_start]) < 1.0:
+        stable_start -= 1
+    if n - stable_start < 4 or raw_times[stable_start] < min_cut_t:
+        return None
+
+    end_dark, end_white = _frame_dark_white_ratios(raw_smalls[-1])
+    mode = ""
+    if end_dark >= 0.84 and body_dark_med < 0.45:
+        mode = "dark"
+    elif end_white >= 0.84 and body_white_med < 0.45:
+        mode = "white"
+    if not mode:
+        return None
+
+    tail_grays = raw_grays[stable_start:]
+    step_diffs = [float(np.mean(cv2.absdiff(tail_grays[k], tail_grays[k + 1]))) for k in range(len(tail_grays) - 1)]
+    if step_diffs and float(np.median(step_diffs)) > 2.2:
+        return None
+
+    # 保护富含文字的深色黑板/菜单/白底 PPT 结尾：检查中心纹理边密度
+    rep_g = raw_grays[(stable_start + n - 1) // 2]
+    edges = np.abs(cv2.Sobel(rep_g, cv2.CV_32F, 1, 0, ksize=3)) > 48.0
+    if float(np.mean(edges)) > 0.022:
+        return None
+
+    # 确认稳定段全段均为极暗/极白
+    for k in range(stable_start, n):
+        dr, wr = _frame_dark_white_ratios(raw_smalls[k])
+        val = dr if mode == "dark" else wr
+        if val < 0.80:
+            return None
+
+    # 向前追溯淡出起点
+    fade_cut = stable_start
+    while fade_cut > 0 and raw_times[fade_cut - 1] >= max(min_cut_t, end_t - min(6.5, total_dur * 0.38)):
+        dr, wr = _frame_dark_white_ratios(raw_smalls[fade_cut - 1])
+        val = dr if mode == "dark" else wr
+        if val < 0.55:
+            break
+        fade_cut -= 1
+
+    if fade_cut >= 6 and (end_t - raw_times[fade_cut]) >= 1.0 and (end_t - raw_times[fade_cut]) <= total_dur * 0.38:
+        return fade_cut
+    return None
+
+
+def detect_soft_transitions(
+    hists: Sequence[np.ndarray],
+    raw_grays: Sequence[np.ndarray],
+    raw_times: Sequence[float],
+    sharp_positions: Sequence[int],
+    is_cut_sharp: np.ndarray,
+    scene_cut_thresh: float,
+    raw_means: Optional[Sequence[float]] = None,
+    raw_stds: Optional[Sequence[float]] = None,
+) -> np.ndarray:
+    """
+    检测渐变/软转场（淡入淡出黑/白场 + 交叉溶解 Cross-dissolve），补充硬切分镜检测。
+    同时支持流式低内存模式（直接传入 raw_means / raw_stds，无需常驻 raw_grays 图像）。
+    """
+    m_cnt = len(sharp_positions)
+    is_soft = np.zeros(m_cnt, dtype=bool)
+    if m_cnt < 4:
+        return is_soft
+
+    def _mean_at(idx: int) -> float:
+        return float(raw_means[idx]) if raw_means is not None else float(np.mean(raw_grays[idx]))
+
+    def _std_at(idx: int) -> float:
+        return float(raw_stds[idx]) if raw_stds is not None else float(np.std(raw_grays[idx]))
+
+    times = np.array([raw_times[i] for i in sharp_positions], dtype=np.float64)
+    means = np.array([_mean_at(i) for i in sharp_positions], dtype=np.float64)
+    stds = np.array([_std_at(i) for i in sharp_positions], dtype=np.float64)
+
+    chosen_times: List[float] = []
+
+    def can_place(t_val: float) -> bool:
+        for ct in chosen_times:
+            if abs(t_val - ct) < 1.3:
+                return False
+        return True
+
+    # 类型 0：检查跨越低清晰度间隔（黑/白场或 50/50 溶解导致 Laplacian 骤降）的候选硬切，重分类为软转场
+    for k in range(1, m_cnt):
+        if not is_cut_sharp[k]:
+            continue
+        pi, ci = sharp_positions[k - 1], sharp_positions[k]
+        span_dt = raw_times[ci] - raw_times[pi]
+        if ci - pi < 3 or span_dt < 0.30 or span_dt > 2.8:
+            continue
+        mid_range = range(pi + 1, ci)
+        has_blank_mid = any(
+            ((_mean_at(j) < 24.0) or (_mean_at(j) > 234.0))
+            and _std_at(j) < 26.0
+            for j in mid_range
+        )
+        hd_total = hist_distance(hists[pi], hists[ci])
+        step_hds = [hist_distance(hists[j], hists[j + 1]) for j in range(pi, ci)]
+        max_step = max(step_hds) if step_hds else hd_total
+        mid_i = (pi + ci) // 2
+        is_smooth_dissolve = (
+            max_step < max(scene_cut_thresh * 0.85, hd_total * 0.65)
+            and hist_distance(hists[pi], hists[mid_i]) >= hd_total * 0.20
+            and hist_distance(hists[mid_i], hists[ci]) >= hd_total * 0.20
+        )
+        if has_blank_mid or is_smooth_dissolve:
+            is_cut_sharp[k] = False
+            is_soft[k] = True
+            chosen_times.append(float(raw_times[ci]))
+
+    def has_cut_between(a: int, b: int) -> bool:
+        return bool(np.any(is_cut_sharp[a + 1:b + 1]) or np.any(is_soft[a + 1:b + 1]))
+
+    # 类型 1：未触发模糊剔除的淡出至黑/白场再淡入 (Fade-through-black / white)
+    is_blank = ((means < 24.0) | (means > 234.0)) & (stds < 26.0)
+    k = 1
+    while k < m_cnt - 1:
+        if is_blank[k]:
+            k_end = k
+            while k_end + 1 < m_cnt and is_blank[k_end + 1]:
+                k_end += 1
+            dur_blank = times[k_end] - times[k]
+            if dur_blank <= 2.2:
+                prev_k = k - 1
+                while prev_k > 0 and (is_blank[prev_k] or times[k] - times[prev_k] < 0.45):
+                    if times[k] - times[prev_k] > 1.6:
+                        break
+                    prev_k -= 1
+                next_k = k_end + 1
+                while next_k < m_cnt - 1 and (is_blank[next_k] or times[next_k] - times[k_end] < 0.45):
+                    if times[next_k] - times[k_end] > 1.6:
+                        break
+                    next_k += 1
+                if (
+                    prev_k >= 0 and next_k < m_cnt
+                    and (not is_blank[prev_k]) and (not is_blank[next_k])
+                    and not has_cut_between(prev_k, next_k)
+                ):
+                    hd = hist_distance(hists[sharp_positions[prev_k]], hists[sharp_positions[next_k]])
+                    if hd >= scene_cut_thresh * 0.70 and can_place(times[k_end]):
+                        cut_k = min(m_cnt - 1, k_end + 1)
+                        is_soft[cut_k] = True
+                        chosen_times.append(float(times[cut_k]))
+            k = k_end + 1
+        else:
+            k += 1
+
+    # 类型 2：连续清晰帧上的交叉溶解 (Cross-dissolve)
+    cand_dissolves: List[Tuple[float, int]] = []
+    dissolve_thresh = max(0.32, scene_cut_thresh * 1.05)
+    for a in range(1, m_cnt - 3):
+        b = a + 2
+        while b < m_cnt - 1 and (times[b] - times[a]) < 0.75:
+            b += 1
+        if b >= m_cnt - 1 or (times[b] - times[a]) > 1.70:
+            continue
+        if has_cut_between(a, b):
+            continue
+        hd_ab = hist_distance(hists[sharp_positions[a]], hists[sharp_positions[b]])
+        if hd_ab < dissolve_thresh:
+            continue
+        pre = a - 1
+        while pre > 0 and (times[a] - times[pre]) < 0.30:
+            pre -= 1
+        post = b + 1
+        while post < m_cnt - 1 and (times[post] - times[b]) < 0.30:
+            post += 1
+        if has_cut_between(pre, a) or has_cut_between(b, post):
+            continue
+        hd_pre = hist_distance(hists[sharp_positions[pre]], hists[sharp_positions[a]])
+        hd_post = hist_distance(hists[sharp_positions[b]], hists[sharp_positions[post]])
+        if hd_pre > 0.16 or hd_post > 0.16:
+            continue
+        mid = (a + b) // 2
+        hd_am = hist_distance(hists[sharp_positions[a]], hists[sharp_positions[mid]])
+        hd_mb = hist_distance(hists[sharp_positions[mid]], hists[sharp_positions[b]])
+        if hd_am < hd_ab * 0.20 or hd_mb < hd_ab * 0.20:
+            continue
+        # 真正的全屏交叉溶解应引起 3×3 多数分块同步漂移（过滤背景单辆过车/局部遮挡）
+        ha = hists[sharp_positions[a]].reshape(9, -1)
+        hb = hists[sharp_positions[b]].reshape(9, -1)
+        blk_dists = np.linalg.norm(ha - hb, axis=1) / math.sqrt(2.0)
+        if int(np.sum(blk_dists >= 0.28)) >= 5:
+            cand_dissolves.append((hd_ab, mid))
+
+    cand_dissolves.sort(reverse=True)
+    for _, mid in cand_dissolves:
+        if can_place(float(times[mid])):
+            is_soft[mid] = True
+            chosen_times.append(float(times[mid]))
+
+    return is_soft
+
+
+def auto_detect_subtitle_band(
+    gray_frames: Sequence[np.ndarray],
+    is_vertical: bool,
+    fallback_band: Tuple[float, float],
+) -> Tuple[Tuple[float, float], bool]:
+    if len(gray_frames) < 6:
+        return fallback_band, False
+
+    search_y1 = 0.55 if is_vertical else 0.66
+    search_y2 = 0.87 if is_vertical else 1.00
+    h, w = gray_frames[0].shape
+    # 横屏探测阶段使用居中 16%~80% 区域，避开两侧/右下角平台水印干扰
+    cx1 = int(w * (0.08 if is_vertical else 0.16))
+    cx2 = int(w * (0.82 if is_vertical else 0.80))
+    top_end = max(8, int(h * 0.52))
+
+    # 快剪视频采样更多帧，保证能收集到足够的“同镜头相邻帧对”
+    idxs = np.linspace(0, len(gray_frames) - 1, min(85, len(gray_frames)), dtype=int)
+    strip_edges, strip_diffs = [], []
+    prev_grad: Optional[np.ndarray] = None
+    prev_top: Optional[np.ndarray] = None
+
+    for k in idxs:
+        g_full = gray_frames[int(k)]
+        roi = g_full[:, cx1:cx2]
+        top_roi = g_full[:top_end, cx1:cx2]
+        gx_bin = (np.abs(cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3)) > 52.0).astype(np.float32)
+        strips = np.array_split(np.mean(gx_bin, axis=1), N_ROW_STRIPS)
+        strip_edges.append(np.array([float(np.mean(s)) for s in strips], dtype=np.float32))
+        if prev_grad is not None and prev_top is not None:
+            # 跳过跨硬切镜头帧对，避免快剪全画面突变淹没底部字幕切换信号
+            top_delta = float(np.mean(cv2.absdiff(top_roi, prev_top)))
+            if top_delta <= 26.0:
+                dstrips = np.array_split(np.mean(np.abs(gx_bin - prev_grad), axis=1), N_ROW_STRIPS)
+                strip_diffs.append(np.array([float(np.mean(s)) for s in dstrips], dtype=np.float32))
+        prev_grad = gx_bin
+        prev_top = top_roi
+
+    edge_mat = np.stack(strip_edges, axis=0)
+    mean_edge = np.mean(edge_mat, axis=0)
+    if len(strip_diffs) >= 4:
+        diff_mat = np.stack(strip_diffs, axis=0)
+        p88_diff = np.percentile(diff_mat, 88, axis=0)
+        med_diff = np.median(diff_mat, axis=0)
+        spike_counts = np.sum(diff_mat > np.maximum(0.016, med_diff * 2.3), axis=0)
+        is_sub_like = (p88_diff > 0.015) & (med_diff < 0.045) & (spike_counts >= 2)
+        temporal_switch = np.where(is_sub_like, p88_diff / (med_diff + 0.025), 0.0)
+    else:
+        temporal_switch = np.zeros(N_ROW_STRIPS, dtype=np.float32)
+
+    score = mean_edge * temporal_switch
+    s_lo = int(search_y1 * N_ROW_STRIPS)
+    s_hi = min(N_ROW_STRIPS, int(math.ceil(search_y2 * N_ROW_STRIPS)))
+    win_strips = max(4, int(round((0.14 if is_vertical else 0.11) * N_ROW_STRIPS)))
+
+    best_score, best_start = 0.0, s_lo
+    for s in range(s_lo, max(s_lo + 1, s_hi - win_strips + 1)):
+        sc = float(np.sum(score[s:s + win_strips]))
+        if sc > best_score:
+            best_score, best_start = sc, s
+
+    if best_score < (0.14 if is_vertical else 0.11):
+        # 兜底：横屏极速快剪中，若底部 84%~100% 居中区域在多数帧持续出现显著高于上方邻域的文字竖边
+        if not is_vertical:
+            bot_lo = int(0.84 * N_ROW_STRIPS)
+            ref_lo = int(0.68 * N_ROW_STRIPS)
+            bot_presence = np.mean(edge_mat[:, bot_lo:] > 0.035, axis=0)
+            ref_edge = float(np.median(mean_edge[ref_lo:bot_lo]))
+            peak_rel = int(np.argmax(mean_edge[bot_lo:]))
+            peak_edge = float(mean_edge[bot_lo + peak_rel])
+            if float(bot_presence[peak_rel]) >= 0.55 and peak_edge >= max(0.065, ref_edge * 1.9):
+                center_s = bot_lo + peak_rel
+                y1 = max(0.78, (center_s - 2) / N_ROW_STRIPS)
+                y2 = min(1.0, (center_s + 3) / N_ROW_STRIPS)
+                return (round(y1, 3), round(y2, 3)), True
+        return fallback_band, False
+
+    y1 = max(search_y1 - 0.015, (best_start - 1) / N_ROW_STRIPS)
+    y2_cap = 0.98 if is_vertical else 1.0
+    y2 = min(y2_cap, (best_start + win_strips + 1) / N_ROW_STRIPS)
+    return (round(y1, 3), round(y2, 3)), True
+
+
+def _pick_motion_contour_box(
+    clean_map: np.ndarray,
+    small_w: int,
+    small_h: int,
+    min_contour_px: float,
+) -> Tuple[Optional[Tuple[float, float, float, float]], float]:
+    """从三帧差分图中挑选主体运动红框，引入温和的中心偏置权重以降低边缘过路车辆/杂物误框。"""
+    _, mask = cv2.threshold(clean_map, 28, 255, cv2.THRESH_BINARY)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _KERNEL_CLOSE_5)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best_box: Optional[Tuple[float, float, float, float]] = None
+    best_area = 0.0
+    best_weighted = 0.0
+    inv_w = 1.0 / max(1, small_w)
+    inv_h = 1.0 / max(1, small_h)
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < min_contour_px:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        if min(bw, bh) <= 4 and max(bw, bh) / max(1, min(bw, bh)) > 10:
+            continue
+        cx_norm = (bx + 0.5 * bw) * inv_w
+        cy_norm = (by + 0.5 * bh) * inv_h
+        dist = math.hypot(cx_norm - 0.5, cy_norm - 0.5)
+        center_weight = 0.55 + 0.45 * (1.0 - min(1.0, dist / 0.72))
+        weighted = area * center_weight
+        if weighted > best_weighted:
+            best_weighted = weighted
+            best_area = area
+            best_box = (bx * inv_w, by * inv_h, bw * inv_w, bh * inv_h)
+    return best_box, best_area
+
+
+def _make_thumb_gray(gray: np.ndarray) -> np.ndarray:
+    """生成 64×36 uint8 极紧凑灰度缩略图（~2.3 KB/帧），用于长视频低内存精细去重与纯色卡判定。"""
+    if gray.shape[0] <= 36 and gray.shape[1] <= 64:
+        return gray.copy()
+    return cv2.resize(gray, (64, 36), interpolation=cv2.INTER_AREA)
+
+
+def _detect_tail_outro_streaming(
+    tail_smalls: Sequence[np.ndarray],
+    tail_grays: Sequence[np.ndarray],
+    tail_times: Sequence[float],
+    body_dark_med: float,
+    body_white_med: float,
+    total_dur: float,
+    scene_cut_thresh: float,
+) -> Optional[float]:
+    """流式低内存版本的片尾检测：仅依赖尾部 ~8s 环形队列与前半段亮度中位数标量。"""
+    n_t = len(tail_smalls)
+    if n_t < 6 or total_dur < 4.5:
+        return None
+    end_t = tail_times[-1]
+    min_cut_t = max(3.0, end_t - min(6.5, total_dur * 0.40))
+    max_cut_t = end_t - 0.8
+    if min_cut_t >= max_cut_t:
+        return None
+    prev_h = compute_block_hsv_hist(tail_smalls[-1])
+    cand: Optional[int] = None
+    for i in range(n_t - 2, -1, -1):
+        if tail_times[i] < min_cut_t - 0.5:
+            break
+        cur_h = compute_block_hsv_hist(tail_smalls[i])
+        if hist_distance(cur_h, prev_h) >= scene_cut_thresh and min_cut_t <= tail_times[i + 1] <= max_cut_t:
+            cand = i + 1
+            break
+        prev_h = cur_h
+    if cand is not None and n_t - cand >= 3:
+        ts = min(n_t - 1, cand + 1)
+        tg = tail_grays[ts:]
+        if len(tg) < 2 or float(np.median([float(np.mean(cv2.absdiff(tg[k], tg[k + 1]))) for k in range(len(tg) - 1)])) <= 2.8:
+            dr, wr = _frame_dark_white_ratios(tail_smalls[(ts + n_t - 1) // 2])
+            if (dr >= 0.68 and body_dark_med < 0.55) or (wr >= 0.68 and body_white_med < 0.55):
+                return float(tail_times[cand])
+    return None
+
+
+def scan_video_dynamics(
+    video_path: Path,
+    preset: PresetConfig,
+    manual_sub_band: Optional[Tuple[float, float]] = None,
+    keep_small_bgr: bool = False,
+    range_start: Optional[float] = None,
+    range_end: Optional[float] = None,
+    stream_threshold: int = 720,
+) -> Tuple[List[FrameMetric], dict, Tuple[float, float], bool]:
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频文件: {video_path}")
+
+    native_fps = sanitize_fps(cap.get(cv2.CAP_PROP_FPS))
+    raw_total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    total_frames = int(raw_total) if (raw_total is not None and math.isfinite(raw_total) and raw_total > 0) else 0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    is_vertical = height > width * 1.05
+    duration = total_frames / native_fps if total_frames > 0 else 0.0
+
+    has_range = (range_start is not None) or (range_end is not None)
+    r_start = max(0.0, float(range_start or 0.0))
+    if duration > 0:
+        r_start = min(r_start, max(0.0, duration - 0.1))
+    r_end = float(range_end) if range_end is not None else (duration if duration > 0 else float("inf"))
+    if duration > 0:
+        r_end = min(r_end, duration)
+    if has_range and math.isfinite(r_end) and r_end <= r_start:
+        cap.release()
+        raise ValueError(f"--range 区间无效: 起点 {r_start:.2f}s 必须小于终点 {r_end:.2f}s（视频总长 {duration:.2f}s）。")
+
+    start_frame = max(0, int(round(r_start * native_fps)))
+    end_frame = int(math.ceil(r_end * native_fps)) if math.isfinite(r_end) else 0
+    if total_frames > 0 and end_frame > 0:
+        end_frame = min(total_frames, end_frame)
+
+    step = max(1, int(round(native_fps / max(0.15, preset.sample_fps))))
+    # 按采样步长平滑决定跳跃 Seek（不再按“大于 10 分钟”一刀切）
+    use_jump_seek = total_frames > 0 and step >= max(24, int(round(native_fps * 0.90)))
+    span_frames = (end_frame - start_frame) if (end_frame > start_frame) else max(0, total_frames - start_frame)
+    est_samples = int(math.ceil(span_frames / max(1, step))) if span_frames > 0 else (stream_threshold + 1)
+    use_streaming = (est_samples > stream_threshold)
+
+    small_w = 0
+    small_h = 0
+    mid_w = 0
+    mid_h = 0
+
+    def _init_dims(w_val: int, h_val: int) -> Tuple[int, int, int, int]:
+        if w_val >= h_val:
+            sw = 260
+            sh = max(96, int(round(h_val * (sw / max(1, w_val)))))
+        else:
+            sh = 300
+            sw = max(120, int(round(w_val * (sh / max(1, h_val)))))
+        ms = min(1.0, 480.0 / max(1, max(w_val, h_val)))
+        mw = max(64, int(round(w_val * ms)))
+        mh = max(64, int(round(h_val * ms)))
+        return sw, sh, mw, mh
+
+    if width > 0 and height > 0:
+        small_w, small_h, mid_w, mid_h = _init_dims(width, height)
+
+    if start_frame > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+
+    def _read_next_frame(target_idx: int, first: bool) -> Tuple[bool, Optional[np.ndarray], int]:
+        nonlocal use_jump_seek
+        if not first and step > 1:
+            if use_jump_seek:
+                if total_frames > 0 and target_idx >= total_frames:
+                    return False, None, target_idx
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+                ok_f, frm_f = cap.read()
+                if not ok_f or frm_f is None or frm_f.size == 0:
+                    return False, None, target_idx
+                return True, frm_f, target_idx
+            cur = target_idx - step + 1
+            for _ in range(step - 1):
+                if end_frame > 0 and cur >= end_frame:
+                    return False, None, cur
+                if not cap.grab():
+                    return False, None, cur
+                cur += 1
+        if end_frame > 0 and target_idx >= end_frame:
+            return False, None, target_idx
+        ok_f, frm_f = cap.read()
+        if not ok_f or frm_f is None or frm_f.size == 0:
+            return False, None, target_idx
+        return True, frm_f, target_idx
+
+    # ---- 流式低内存路径（中长视频采样帧数 > stream_threshold，内存恒定 < 50MB）----
+    if use_streaming:
+        raw_indices: List[int] = []
+        raw_times: List[float] = []
+        raw_sharp: List[float] = []
+        raw_means: List[float] = []
+        raw_stds: List[float] = []
+        raw_darks: List[float] = []
+        raw_whites: List[float] = []
+        hists: List[np.ndarray] = []
+        thumbs: List[np.ndarray] = []
+        kept_bgrs: List[Optional[np.ndarray]] = []
+        sub_inks: List[float] = []
+        sub_ediffs: List[float] = []
+        stream_motions: List[float] = []
+        stream_bboxes: List[Optional[Tuple[float, float, float, float]]] = []
+        stream_areas: List[float] = []
+
+        probe_stride = max(1, est_samples // 85)
+        sub_probe_grays: List[np.ndarray] = []
+        tail_cap = max(10, min(60, int(round(max(0.5, preset.sample_fps) * 8.0))))
+        tail_smalls: Deque[np.ndarray] = deque(maxlen=tail_cap)
+        tail_grays: Deque[np.ndarray] = deque(maxlen=tail_cap)
+        tail_times: Deque[float] = deque(maxlen=tail_cap)
+        # 3 帧滑窗 (pos_i, timestamp, gray)
+        win_buf: Deque[Tuple[int, float, np.ndarray, np.ndarray]] = deque(maxlen=3)
+        prev_sub_edge: Optional[np.ndarray] = None
+        stream_ignore: List[Tuple[float, float]] = []
+        sub_hint: Tuple[float, float] = (0.74, 0.98)
+
+        def _flush_center_motion() -> None:
+            if len(win_buf) < 2:
+                return
+            if len(win_buf) == 3:
+                (_, _, g_p, h_p), (ci, _, g_c, h_c), (_, _, g_n, h_n) = win_buf[0], win_buf[1], win_buf[2]
+                cut_prev = hist_distance(h_p, h_c) >= preset.scene_cut_threshold
+                cut_next = hist_distance(h_c, h_n) >= preset.scene_cut_threshold
+                if cut_prev:
+                    return
+                d_prev = compute_masked_absdiff(g_p, g_c, stream_ignore)
+                d_next = compute_masked_absdiff(g_n, g_c, stream_ignore) if not cut_next else None
+                score_map = np.minimum(d_prev, d_next) if d_next is not None else d_prev
+            else:
+                return
+            clean_map = np.where(score_map >= 24, score_map, 0).astype(np.uint8)
+            flat = clean_map.ravel()
+            top_k = max(1, int(flat.size * 0.02))
+            m_score = float(np.mean(np.partition(flat, -top_k)[-top_k:])) / 255.0
+            min_cpx = small_w * small_h * preset.min_roi_ratio
+            best_box, best_area = _pick_motion_contour_box(clean_map, small_w, small_h, min_cpx)
+            if best_box is None:
+                m_score *= 0.25
+            stream_motions[ci] = m_score
+            stream_bboxes[ci] = best_box
+            stream_areas[ci] = best_area / max(1, small_w * small_h)
+
+        clip_stride = max(1, est_samples // 160) if keep_small_bgr else 0
+        frame_idx = start_frame
+        sample_i = 0
+        while True:
+            ok, frame, got_idx = _read_next_frame(frame_idx, first=(sample_i == 0))
+            if not ok or frame is None:
+                break
+            if width <= 0 or height <= 0:
+                height, width = frame.shape[:2]
+                is_vertical = height > width * 1.05
+                small_w, small_h, mid_w, mid_h = _init_dims(width, height)
+            if sample_i == 0:
+                orient_fb = preset.default_sub_band if (is_vertical or preset.name != "short") else (0.80, 1.00)
+                sub_hint = manual_sub_band if manual_sub_band is not None else orient_fb
+                if is_vertical:
+                    stream_ignore = [(0.0, 0.14), (0.88, 1.0)]
+                if manual_sub_band is not None:
+                    stream_ignore.append(manual_sub_band)
+                elif not is_vertical:
+                    stream_ignore.append((0.84, 1.0))
+
+            mid_bgr = cv2.resize(frame, (mid_w, mid_h), interpolation=cv2.INTER_AREA) if (width > mid_w or height > mid_h) else frame
+            mid_gray = cv2.cvtColor(mid_bgr, cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(mid_gray, cv2.CV_64F).var())
+            small = cv2.resize(mid_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            gray = cv2.resize(mid_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            ts = got_idx / native_fps
+            dr, wr = _frame_dark_white_ratios(small)
+            hv = compute_block_hsv_hist(small, mask_bands=stream_ignore)
+
+            raw_indices.append(got_idx)
+            raw_times.append(ts)
+            raw_sharp.append(sharpness)
+            raw_means.append(float(np.mean(gray)))
+            raw_stds.append(float(np.std(gray)))
+            raw_darks.append(dr)
+            raw_whites.append(wr)
+            hists.append(hv)
+            thumbs.append(_make_thumb_gray(gray))
+            kept_bgrs.append(small.copy() if (keep_small_bgr and clip_stride > 0 and sample_i % clip_stride == 0) else None)
+            stream_motions.append(0.0)
+            stream_bboxes.append(None)
+            stream_areas.append(0.0)
+
+            sy1_h, sy2_h = int(small_h * sub_hint[0]), int(small_h * sub_hint[1])
+            sx1_h, sx2_h = int(small_w * 0.06), int(small_w * (0.84 if is_vertical else 0.94))
+            sp = gray[sy1_h:sy2_h, sx1_h:sx2_h]
+            if sp.size > 0:
+                cur_edge = (np.abs(cv2.Sobel(sp, cv2.CV_32F, 1, 0, ksize=3)) > 52.0).astype(np.uint8) * 255
+                sub_inks.append(float(np.count_nonzero(cur_edge)) / max(1, cur_edge.size))
+                if prev_sub_edge is not None and prev_sub_edge.shape == cur_edge.shape:
+                    sub_ediffs.append(float(np.mean(cv2.absdiff(prev_sub_edge, cur_edge))) / 255.0)
+                else:
+                    sub_ediffs.append(0.0)
+                prev_sub_edge = cur_edge
+            else:
+                sub_inks.append(0.0)
+                sub_ediffs.append(0.0)
+
+            if sample_i % probe_stride == 0 and len(sub_probe_grays) < 85:
+                sub_probe_grays.append(gray)
+            if preset.trim_platform_outro and not has_range:
+                tail_smalls.append(small)
+                tail_grays.append(gray)
+                tail_times.append(ts)
+
+            win_buf.append((sample_i, ts, gray, hv))
+            if len(win_buf) == 3:
+                _flush_center_motion()
+
+            sample_i += 1
+            frame_idx = got_idx + step
+
+        cap.release()
+        n = len(raw_indices)
+        if n == 0:
+            raise RuntimeError("未能从视频（或指定 --range 区间）中解码出任何帧")
+        if total_frames <= 0:
+            total_frames = max(frame_idx, raw_indices[-1] + 1)
+            duration = total_frames / native_fps
+        orig_duration = duration if duration > 0 else raw_times[-1]
+
+        outro_start_time: Optional[float] = None
+        if preset.trim_platform_outro and not has_range and len(tail_smalls) >= 6:
+            body_end = max(4, int(n * 0.55))
+            b_dark = float(np.median(raw_darks[:body_end]))
+            b_white = float(np.median(raw_whites[:body_end]))
+            cut_t = _detect_tail_outro_streaming(
+                list(tail_smalls), list(tail_grays), list(tail_times),
+                b_dark, b_white, raw_times[-1] - raw_times[0],
+                scene_cut_thresh=max(0.26, preset.scene_cut_threshold - 0.04),
+            )
+            if cut_t is not None:
+                cut_pos = next((k for k in range(n) if raw_times[k] >= cut_t), n)
+                if cut_pos >= 6 and cut_pos < n:
+                    outro_start_time = float(raw_times[cut_pos])
+                    for lst in (
+                        raw_indices, raw_times, raw_sharp, raw_means, raw_stds, raw_darks, raw_whites,
+                        hists, thumbs, kept_bgrs, sub_inks, sub_ediffs, stream_motions, stream_bboxes, stream_areas,
+                    ):
+                        del lst[cut_pos:]
+                    n = len(raw_indices)
+
+        sharp_arr = np.array(raw_sharp, dtype=np.float64)
+        is_blur = np.zeros(n, dtype=bool)
+        win_r = max(3, int(round(max(1.0, preset.sample_fps) * 0.8)))
+        for i in range(n):
+            loc_p75 = float(np.percentile(sharp_arr[max(0, i - win_r):min(n, i + win_r + 1)], 75))
+            if loc_p75 > 12.0 and sharp_arr[i] < loc_p75 * 0.48:
+                is_blur[i] = True
+        sharp_positions = [i for i in range(n) if not is_blur[i]]
+        if len(sharp_positions) < 2:
+            is_blur[:] = False
+            sharp_positions = list(range(n))
+
+        orient_fallback_band = preset.default_sub_band if (is_vertical or preset.name != "short") else (0.80, 1.00)
+        if manual_sub_band is not None:
+            sub_band, sub_auto_found = manual_sub_band, False
+        elif preset.auto_subtitle_band and len(sub_probe_grays) >= 6:
+            sub_band, sub_auto_found = auto_detect_subtitle_band(
+                sub_probe_grays, is_vertical=is_vertical, fallback_band=orient_fallback_band,
+            )
+        else:
+            sub_band, sub_auto_found = orient_fallback_band, False
+
+        hist_diffs = np.zeros(n, dtype=np.float64)
+        m_cnt = len(sharp_positions)
+        is_cut_sharp = np.zeros(m_cnt, dtype=bool)
+        for k in range(1, m_cnt):
+            pi, ci = sharp_positions[k - 1], sharp_positions[k]
+            hd = hist_distance(hists[pi], hists[ci])
+            hist_diffs[ci] = hd
+            if hd >= preset.scene_cut_threshold:
+                is_cut_sharp[k] = True
+        is_soft_sharp = detect_soft_transitions(
+            hists, (), raw_times, sharp_positions, is_cut_sharp, preset.scene_cut_threshold,
+            raw_means=raw_means, raw_stds=raw_stds,
+        )
+        is_soft_full = np.zeros(n, dtype=bool)
+        for k in range(m_cnt):
+            if is_soft_sharp[k]:
+                is_soft_full[sharp_positions[k]] = True
+
+        metrics = [
+            FrameMetric(
+                frame_idx=raw_indices[i],
+                timestamp=raw_times[i],
+                hist=hists[i],
+                hist_diff=float(hist_diffs[i]),
+                local_motion=float(stream_motions[i]),
+                sharpness=float(raw_sharp[i]),
+                is_blur=bool(is_blur[i]),
+                is_soft_cut=bool(is_soft_full[i]),
+                motion_bbox=stream_bboxes[i],
+                motion_area_ratio=float(stream_areas[i]),
+                sub_edge_map=None,
+                small_gray=None,
+                small_bgr=kept_bgrs[i],
+                thumb_gray=thumbs[i],
+                mean_gray=raw_means[i],
+                std_gray=raw_stds[i],
+                dark_ratio=raw_darks[i],
+                white_ratio=raw_whites[i],
+                sub_ink_ratio=sub_inks[i],
+                sub_edge_diff=sub_ediffs[i],
+            )
+            for i in range(n)
+        ]
+        video_info = {
+            "native_fps": native_fps,
+            "total_frames": total_frames,
+            "width": width,
+            "height": height,
+            "is_vertical": is_vertical,
+            "duration": orig_duration,
+            "content_start": float(raw_times[0]),
+            "content_duration": float(raw_times[-1]),
+            "effective_span": float(max(0.0, raw_times[-1] - raw_times[0])),
+            "range_sec": [round(r_start, 2), round(r_end if math.isfinite(r_end) else raw_times[-1], 2)] if has_range else None,
+            "outro_trimmed_at": outro_start_time,
+            "sampled_count": n,
+            "blur_count": int(np.sum(is_blur)),
+            "hard_cuts_count": int(np.sum(is_cut_sharp)),
+            "soft_cuts_count": int(np.sum(is_soft_sharp)),
+            "ignore_bands": stream_ignore,
+            "streaming_scan": True,
+            "jump_seek_used": use_jump_seek,
+            "effective_sample_fps": round(native_fps / max(1, step), 2),
+        }
+        return metrics, video_info, sub_band, sub_auto_found
+
+    # ---- 精确双阶段路径（短视频 / 局部 --range，采样帧数 <= stream_threshold）----
+    raw_indices = []
+    raw_times = []
+    raw_sharp = []
+    raw_grays: List[np.ndarray] = []
+    raw_smalls: List[np.ndarray] = []
+
+    frame_idx = start_frame
+    sample_i = 0
+    while True:
+        ok, frame, got_idx = _read_next_frame(frame_idx, first=(sample_i == 0))
+        if not ok or frame is None:
+            break
+
+        if width <= 0 or height <= 0:
+            height, width = frame.shape[:2]
+            is_vertical = height > width * 1.05
+            small_w, small_h, mid_w, mid_h = _init_dims(width, height)
+
+        # 先缩放到 <=480px 再做灰度转换与二次缩放，显著降低 1080p/4K 视频开销
+        if width > mid_w or height > mid_h:
+            mid_bgr = cv2.resize(frame, (mid_w, mid_h), interpolation=cv2.INTER_AREA)
+        else:
+            mid_bgr = frame
+        mid_gray = cv2.cvtColor(mid_bgr, cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(mid_gray, cv2.CV_64F).var())
+        small = cv2.resize(mid_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        gray = cv2.resize(mid_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+
+        raw_indices.append(got_idx)
+        raw_times.append(got_idx / native_fps)
+        raw_sharp.append(sharpness)
+        raw_grays.append(gray)
+        raw_smalls.append(small)
+        sample_i += 1
+        frame_idx = got_idx + step
+
+    cap.release()
+    n = len(raw_indices)
+    if n == 0:
+        raise RuntimeError("未能从视频（或指定 --range 区间）中解码出任何帧")
+    if total_frames <= 0:
+        total_frames = max(frame_idx, raw_indices[-1] + 1)
+        duration = total_frames / native_fps
+
+    orig_duration = duration if duration > 0 else raw_times[-1]
+
+    # 0. 自动裁掉短视频末尾平台黑/白屏引导片尾页（局部 --range 下钻时不自动裁片尾）
+    outro_start_time = None
+    if preset.trim_platform_outro and not has_range:
+        outro_cut = detect_platform_outro_cutoff(
+            raw_smalls, raw_grays, raw_times, scene_cut_thresh=max(0.26, preset.scene_cut_threshold - 0.04)
+        )
+        if outro_cut is not None and outro_cut >= 6:
+            outro_start_time = float(raw_times[outro_cut])
+            raw_indices = raw_indices[:outro_cut]
+            raw_times = raw_times[:outro_cut]
+            raw_sharp = raw_sharp[:outro_cut]
+            raw_grays = raw_grays[:outro_cut]
+            raw_smalls = raw_smalls[:outro_cut]
+            n = len(raw_indices)
+
+    # 1. 局部滑动窗口判定严重模糊帧
+    sharp_arr = np.array(raw_sharp, dtype=np.float64)
+    is_blur = np.zeros(n, dtype=bool)
+    win_r = max(4, int(round(preset.sample_fps * 0.8)))
+    for i in range(n):
+        loc_p75 = float(np.percentile(sharp_arr[max(0, i - win_r):min(n, i + win_r + 1)], 75))
+        if loc_p75 > 12.0 and sharp_arr[i] < loc_p75 * 0.48:
+            is_blur[i] = True
+
+    sharp_positions = [i for i in range(n) if not is_blur[i]]
+    if len(sharp_positions) < 2:
+        is_blur[:] = False
+        sharp_positions = list(range(n))
+
+    # 2. 动态字幕带探测（仅在无片尾的正文上执行；横屏默认回退到底部 80%~100%，不复用竖屏中下部带）
+    orient_fallback_band = preset.default_sub_band if (is_vertical or preset.name != "short") else (0.80, 1.00)
+    if manual_sub_band is not None:
+        sub_band, sub_auto_found = manual_sub_band, False
+    elif preset.auto_subtitle_band:
+        sub_band, sub_auto_found = auto_detect_subtitle_band(
+            [raw_grays[i] for i in sharp_positions],
+            is_vertical=is_vertical,
+            fallback_band=orient_fallback_band,
+        )
+    else:
+        sub_band, sub_auto_found = orient_fallback_band, False
+
+    # 无字幕视频绝不屏蔽正文主体运动区
+    ignore_bands: List[Tuple[float, float]] = []
+    if manual_sub_band is not None or sub_auto_found or (not preset.auto_subtitle_band):
+        ignore_bands.append(sub_band)
+    if is_vertical:
+        ignore_bands.append((0.0, 0.14))
+        ignore_bands.append((0.88, 1.0))
+
+    hists = [compute_block_hsv_hist(sm, mask_bands=ignore_bands) for sm in raw_smalls]
+
+    hist_diffs = np.zeros(n, dtype=np.float64)
+    local_motions = np.zeros(n, dtype=np.float64)
+    motion_bboxes: List[Optional[Tuple[float, float, float, float]]] = [None] * n
+    motion_areas = np.zeros(n, dtype=np.float64)
+
+    m_cnt = len(sharp_positions)
+    is_cut_sharp = np.zeros(m_cnt, dtype=bool)
+    for k in range(1, m_cnt):
+        pi, ci = sharp_positions[k - 1], sharp_positions[k]
+        hd = hist_distance(hists[pi], hists[ci])
+        hist_diffs[ci] = hd
+        if hd >= preset.scene_cut_threshold:
+            is_cut_sharp[k] = True
+
+    is_soft_sharp = detect_soft_transitions(
+        hists, raw_grays, raw_times, sharp_positions, is_cut_sharp, preset.scene_cut_threshold
+    )
+    is_soft_full = np.zeros(n, dtype=bool)
+    for k in range(m_cnt):
+        if is_soft_sharp[k]:
+            is_soft_full[sharp_positions[k]] = True
+    any_cut_sharp = is_cut_sharp | is_soft_sharp
+
+    # 时间归一化 (~0.16s) 三帧差分交集 + 中心偏置红框
+    target_dt = 0.16
+    min_contour_px = small_w * small_h * preset.min_roi_ratio
+    for k in range(m_cnt):
+        ci = sharp_positions[k]
+        if any_cut_sharp[k]:
+            continue
+        t_c = raw_times[ci]
+
+        pk = -1
+        for j in range(k - 1, -1, -1):
+            if any_cut_sharp[j + 1]:
+                break
+            pk = j
+            if t_c - raw_times[sharp_positions[j]] >= target_dt:
+                break
+
+        nk = -1
+        for j in range(k + 1, m_cnt):
+            if any_cut_sharp[j]:
+                break
+            nk = j
+            if raw_times[sharp_positions[j]] - t_c >= target_dt:
+                break
+
+        d_prev = compute_masked_absdiff(raw_grays[sharp_positions[pk]], raw_grays[ci], ignore_bands) if pk >= 0 else None
+        d_next = compute_masked_absdiff(raw_grays[sharp_positions[nk]], raw_grays[ci], ignore_bands) if nk >= 0 else None
+        if d_prev is not None and d_next is not None:
+            score_map = np.minimum(d_prev, d_next)
+        elif d_prev is not None:
+            score_map = d_prev
+        elif d_next is not None:
+            score_map = d_next
+        else:
+            continue
+
+        clean_map = np.where(score_map >= 24, score_map, 0).astype(np.uint8)
+        flat = clean_map.ravel()
+        top_k = max(1, int(flat.size * 0.02))
+        m_score = float(np.mean(np.partition(flat, -top_k)[-top_k:])) / 255.0
+
+        best_box, best_area = _pick_motion_contour_box(clean_map, small_w, small_h, min_contour_px)
+        if best_box is None:
+            m_score *= 0.25
+
+        local_motions[ci] = m_score
+        motion_bboxes[ci] = best_box
+        motion_areas[ci] = best_area / (small_w * small_h)
+
+    for i in range(n):
+        if is_blur[i]:
+            li = i - 1
+            while li >= 0 and is_blur[li]:
+                li -= 1
+            ri = i + 1
+            while ri < n and is_blur[ri]:
+                ri += 1
+            if li >= 0 and ri < n and hist_diffs[ri] < preset.scene_cut_threshold:
+                local_motions[i] = 0.5 * (local_motions[li] + local_motions[ri])
+            elif li >= 0:
+                local_motions[i] = local_motions[li]
+
+    sy1, sy2 = int(small_h * sub_band[0]), int(small_h * sub_band[1])
+    sx1, sx2 = int(small_w * 0.06), int(small_w * (0.84 if is_vertical else 0.94))
+
+    metrics = []
+    prev_em: Optional[np.ndarray] = None
+    for i in range(n):
+        g_i = raw_grays[i]
+        sp = g_i[sy1:sy2, sx1:sx2]
+        gx = np.abs(cv2.Sobel(sp, cv2.CV_32F, 1, 0, ksize=3)) if sp.size > 0 else np.zeros((1, 1), dtype=np.float32)
+        em = (gx > 52.0).astype(np.uint8) * 255
+        ink_r = float(np.count_nonzero(em)) / max(1, em.size)
+        ed = float(np.mean(cv2.absdiff(prev_em, em))) / 255.0 if (prev_em is not None and prev_em.shape == em.shape) else 0.0
+        prev_em = em
+        metrics.append(
+            FrameMetric(
+                frame_idx=raw_indices[i],
+                timestamp=raw_times[i],
+                hist=hists[i],
+                hist_diff=float(hist_diffs[i]),
+                local_motion=float(local_motions[i]),
+                sharpness=float(raw_sharp[i]),
+                is_blur=bool(is_blur[i]),
+                is_soft_cut=bool(is_soft_full[i]),
+                motion_bbox=motion_bboxes[i],
+                motion_area_ratio=float(motion_areas[i]),
+                sub_edge_map=em,
+                small_gray=g_i,
+                small_bgr=raw_smalls[i] if keep_small_bgr else None,
+                thumb_gray=_make_thumb_gray(g_i),
+                mean_gray=float(np.mean(g_i)),
+                std_gray=float(np.std(g_i)),
+                dark_ratio=float(np.mean(g_i < 48)),
+                white_ratio=float(np.mean(g_i > 228)),
+                sub_ink_ratio=ink_r,
+                sub_edge_diff=ed,
+            )
+        )
+
+    video_info = {
+        "native_fps": native_fps,
+        "total_frames": total_frames,
+        "width": width,
+        "height": height,
+        "is_vertical": is_vertical,
+        "duration": orig_duration,
+        "content_start": float(raw_times[0]),
+        "content_duration": float(raw_times[-1]),
+        "effective_span": float(max(0.0, raw_times[-1] - raw_times[0])),
+        "range_sec": [round(r_start, 2), round(r_end if math.isfinite(r_end) else raw_times[-1], 2)] if has_range else None,
+        "outro_trimmed_at": outro_start_time,
+        "sampled_count": n,
+        "blur_count": int(np.sum(is_blur)),
+        "hard_cuts_count": int(np.sum(is_cut_sharp)),
+        "soft_cuts_count": int(np.sum(is_soft_sharp)),
+        "ignore_bands": ignore_bands,
+        "streaming_scan": False,
+        "jump_seek_used": use_jump_seek,
+        "effective_sample_fps": round(native_fps / max(1, step), 2),
+    }
+    return metrics, video_info, sub_band, sub_auto_found
+
+
+def try_clip_query_scoring(metrics: Sequence[FrameMetric], query: str) -> bool:
+    """可选视觉语义打分（安装 open_clip 后自动启用，借鉴 AKS 相关性+覆盖度思路）"""
+    if not query or not importlib.util.find_spec("open_clip"):
+        return False
+    try:
+        import open_clip  # type: ignore
+        import torch  # type: ignore
+        log_info("      [CLIP] 使用 open_clip 计算按问题语义相关性 ...")
+        model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k")
+        tokenizer = open_clip.get_tokenizer("ViT-B-32")
+        model.eval()
+        with torch.no_grad():
+            txt_feat = model.encode_text(tokenizer([query]))
+            txt_feat = txt_feat / txt_feat.norm(dim=-1, keepdim=True)
+            valid = [m for m in metrics if (not m.is_blur) and m.small_bgr is not None]
+            # 最多均匀采样 64 帧打分并插值，CPU 依然很快
+            step = max(1, len(valid) // 64)
+            picks = valid[::step]
+            imgs = torch.stack([preprocess(Image.fromarray(cv2.cvtColor(m.small_bgr, cv2.COLOR_BGR2RGB))) for m in picks])
+            img_feats = model.encode_image(imgs)
+            img_feats = img_feats / img_feats.norm(dim=-1, keepdim=True)
+            sims = (img_feats @ txt_feat.T).squeeze(-1).cpu().numpy()
+            s_min, s_max = float(sims.min()), float(sims.max())
+            norm_sims = (sims - s_min) / max(1e-5, s_max - s_min)
+            for m, sv in zip(picks, norm_sims):
+                m.query_sim = float(sv)
+        return True
+    except Exception:
+        return False
+
+
+# ============================================================================
+# 智能 Seek + 顺序抽取器（短视频零偏移，长视频跨大间隔快速跳转提速）
+# ============================================================================
+
+def extract_exact_frames(video_path: Path, needed_indices: Sequence[int]) -> Dict[int, np.ndarray]:
+    targets = sorted({int(i) for i in needed_indices if int(i) >= 0})
+    if not targets:
+        return {}
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return {}
+    native_fps = sanitize_fps(cap.get(cv2.CAP_PROP_FPS))
+    seek_jump_thresh = max(150, int(round(native_fps * 6.0)))
+
+    result: Dict[int, np.ndarray] = {}
+    ptr = 0
+    curr = 0
+    last_target = targets[-1]
+
+    while curr <= last_target and ptr < len(targets):
+        tgt = targets[ptr]
+        if tgt - curr >= seek_jump_thresh:
+            # 提前 15 帧跳转再顺滑 grab 到目标帧；若编码器 seek 超前则回退重试或顺序重抓
+            prev_curr = curr
+            safe_pos = max(curr, tgt - 15)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, safe_pos)
+            actual_raw = cap.get(cv2.CAP_PROP_POS_FRAMES)
+            actual = int(round(actual_raw)) if (actual_raw is not None and math.isfinite(actual_raw)) else safe_pos
+            if actual > tgt:
+                retry_pos = max(prev_curr, tgt - 90)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, retry_pos)
+                retry_raw = cap.get(cv2.CAP_PROP_POS_FRAMES)
+                actual = int(round(retry_raw)) if (retry_raw is not None and math.isfinite(retry_raw)) else retry_pos
+                if actual > tgt:
+                    cap.release()
+                    cap = cv2.VideoCapture(str(video_path))
+                    if not cap.isOpened():
+                        return result
+                    actual = 0
+            curr = max(0, actual)
+        while curr < tgt:
+            if not cap.grab():
+                cap.release()
+                return result
+            curr += 1
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            break
+        result[curr] = frame
+        curr += 1
+        ptr += 1
+
+    cap.release()
+    return result
+
+
+# ============================================================================
+# 第二阶段：多通道字幕提取（外挂 -> 内封软字幕 -> 硬字幕 OCR -> 本地 ASR）
+# ============================================================================
+
+def normalize_sub_text(text: str) -> str:
+    return re.sub(r"[\s，。！？、,.!?:：;；“”\"'‘’（）()\[\]【】·~—\-_|/\\]+", "", text).lower()
+
+
+def clean_ocr_text(text: str) -> str:
+    t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text or "")
+    t = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[0-9A-Za-z，。！？、：；])", "", t)
+    t = re.sub(r"(?<=[0-9A-Za-z，。！？、：；])\s+(?=[\u4e00-\u9fff])", "", t)
+    # 剥离偶尔并入字幕带右下角的抖音/快手号水印尾巴
+    t = re.sub(r"(?:^|\s)[抖音快手]{2}号[:：]?\s*[A-Za-z0-9_.\-]+", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def score_ocr_candidate(text: str) -> float:
+    t = clean_ocr_text(text)
+    if not t:
+        return -1.0
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", t))
+    alnum = len(re.findall(r"[A-Za-z0-9]", t))
+    noise = len(re.findall(r"[^\u4e00-\u9fffA-Za-z0-9，。！？、,.!?:：;；“”\"'（）()【】%℃·\- ]", t))
+    if cjk == 0 and alnum < 3:
+        return 0.0
+    return cjk * 2.2 + alnum * 0.9 - noise * 2.5
+
+
+def is_platform_noise_text(text: str) -> bool:
+    norm = normalize_sub_text(text)
+    if not norm:
+        return True
+    if re.fullmatch(r"[一丨丶丿乙亅十卜厂二三]+", norm):
+        return True
+    for pat in PLATFORM_NOISE_PATTERNS:
+        if re.search(pat, norm, flags=re.IGNORECASE) and len(norm) <= 18:
+            return True
+    return False
+
+
+def annotate_cues(cues: List[SubtitleCue], query_terms: Sequence[str] = ()) -> List[SubtitleCue]:
+    for c in cues:
+        low = c.text.lower()
+        c.matched_keywords = [kw for kw in HIGHLIGHT_KEYWORDS if kw in low]
+        c.query_hits = [qt for qt in query_terms if qt in low]
+        c.is_highlight = bool(c.matched_keywords or c.query_hits)
+    return cues
+
+
+def merge_duplicate_cues(cues: Sequence[SubtitleCue], sim_threshold: float = 0.78) -> List[SubtitleCue]:
+    merged: List[SubtitleCue] = []
+    for cue in cues:
+        txt = clean_ocr_text(cue.text)
+        norm_curr = normalize_sub_text(txt)
+        if len(norm_curr) < 2 or is_platform_noise_text(txt):
+            continue
+        if merged:
+            prev = merged[-1]
+            norm_prev = normalize_sub_text(prev.text)
+            sim = difflib.SequenceMatcher(None, norm_prev, norm_curr).ratio()
+            is_substr = (len(norm_curr) >= 4 and norm_curr in norm_prev) or (
+                len(norm_prev) >= 4 and norm_prev in norm_curr
+            )
+            gap = cue.start - prev.end
+            # 相邻极近（<=0.8s）的短句放宽模糊阈值，避免硬字幕单帧错字连出多条重复句
+            eff_thresh = min(sim_threshold, 0.66) if (gap <= 0.8 and max(len(norm_prev), len(norm_curr)) <= 16) else sim_threshold
+            if gap <= 1.2 and (sim >= eff_thresh or is_substr):
+                prev.end = max(prev.end, cue.end)
+                if score_ocr_candidate(txt) > score_ocr_candidate(prev.text):
+                    prev.text = txt
+                continue
+        merged.append(SubtitleCue(start=cue.start, end=cue.end, text=txt))
+    return annotate_cues(merged)
+
+
+def parse_srt_or_vtt(content: str) -> List[SubtitleCue]:
+    content = content.replace("\ufeff", "").replace("\r\n", "\n")
+    time_pat = re.compile(
+        r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{3})"
+    )
+    tag_pat = re.compile(r"<[^>]+>|\{\\[^}]+\}")
+    cues: List[SubtitleCue] = []
+    for blk in re.split(r"\n\s*\n", content.strip()):
+        lines = [ln.strip() for ln in blk.split("\n") if ln.strip()]
+        m, t_idx = None, -1
+        for i, ln in enumerate(lines):
+            m = time_pat.search(ln)
+            if m:
+                t_idx = i
+                break
+        if not m:
+            continue
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
+        start = int(h1 or 0) * 3600 + int(m1) * 60 + int(s1) + int(ms1) / 1000.0
+        end = int(h2 or 0) * 3600 + int(m2) * 60 + int(s2) + int(ms2) / 1000.0
+        txt = " ".join([tag_pat.sub("", ln).strip() for ln in lines[t_idx + 1:]]).strip()
+        if txt:
+            cues.append(SubtitleCue(start=start, end=end, text=txt))
+    return merge_duplicate_cues(cues)
+
+
+def parse_ass(content: str) -> List[SubtitleCue]:
+    tag_pat = re.compile(r"\{\\[^}]*\}")
+    cues: List[SubtitleCue] = []
+    for line in content.splitlines():
+        if not line.startswith("Dialogue:"):
+            continue
+        parts = line[len("Dialogue:"):].split(",", 9)
+        if len(parts) < 10:
+            continue
+        try:
+            sh, sm, ss = parts[1].strip().split(":")
+            eh, em, es = parts[2].strip().split(":")
+            start = int(sh) * 3600 + int(sm) * 60 + float(ss)
+            end = int(eh) * 3600 + int(em) * 60 + float(es)
+        except ValueError:
+            continue
+        txt = tag_pat.sub("", parts[9].strip()).replace("\\N", " ").replace("\\n", " ").strip()
+        if txt:
+            cues.append(SubtitleCue(start=start, end=end, text=txt))
+    cues.sort(key=lambda c: c.start)
+    return merge_duplicate_cues(cues)
+
+
+def try_sidecar_subtitles(video_path: Path) -> Tuple[List[SubtitleCue], str]:
+    stem, parent = video_path.stem, video_path.parent
+    escaped_stem = glob.escape(stem)
+    for ext in (".srt", ".vtt", ".ass", ".ssa"):
+        cand = parent / f"{stem}{ext}"
+        if not cand.exists():
+            matches = sorted(parent.glob(f"{escaped_stem}.*{ext}"))
+            cand = matches[0] if matches else cand
+        if cand.exists():
+            for enc in ("utf-8", "utf-8-sig", "gb18030", "utf-16"):
+                try:
+                    raw = cand.read_text(encoding=enc)
+                    cues = parse_ass(raw) if ext in (".ass", ".ssa") else parse_srt_or_vtt(raw)
+                    if cues:
+                        return cues, f"外挂字幕 ({cand.name})"
+                    break
+                except UnicodeDecodeError:
+                    continue
+    return [], ""
+
+
+def try_embedded_soft_subtitles(video_path: Path, scratch_dir: Optional[Path] = None) -> Tuple[List[SubtitleCue], str]:
+    ffmpeg, ffprobe = find_cli_binary("ffmpeg"), find_cli_binary("ffprobe")
+    if not ffmpeg or not ffprobe:
+        return [], ""
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "s", "-show_entries", "stream=index", "-of", "json", str(video_path)],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        if not (json.loads(proc.stdout or "{}").get("streams") or []):
+            return [], ""
+        with tempfile.TemporaryDirectory(dir=str(scratch_dir or video_path.parent), prefix=".sub_tmp_") as tmpdir:
+            out_srt = Path(tmpdir) / "extracted.srt"
+            subprocess.run(
+                [ffmpeg, "-y", "-v", "error", "-i", str(video_path), "-map", "0:s:0", str(out_srt)],
+                capture_output=True, timeout=30, check=True,
+            )
+            if out_srt.exists():
+                cues = parse_srt_or_vtt(out_srt.read_text(encoding="utf-8", errors="ignore"))
+                if cues:
+                    return cues, "内封软字幕轨 (ffmpeg)"
+    except Exception:
+        pass
+    return [], ""
+
+
+def _get_rapidocr_engine(device: str = "auto") -> object:
+    """获取缓存的 RapidOCR 实例；若 onnxruntime 支持 CUDA/DirectML 且未指定 cpu，则自动启用 GPU。"""
+    from rapidocr_onnxruntime import RapidOCR  # type: ignore
+    key = "cpu" if device == "cpu" else "auto"
+    if key in _RAPIDOCR_ENGINE_CACHE:
+        return _RAPIDOCR_ENGINE_CACHE[key]
+    if key != "cpu":
+        _register_nvidia_dll_dirs()
+        try:
+            import onnxruntime as ort  # type: ignore
+            provs = set(ort.get_available_providers())
+            if "CUDAExecutionProvider" in provs:
+                eng = RapidOCR(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
+                _RAPIDOCR_ENGINE_CACHE[key] = eng
+                return eng
+            if "DmlExecutionProvider" in provs:
+                eng = RapidOCR(det_use_dml=True, cls_use_dml=True, rec_use_dml=True)
+                _RAPIDOCR_ENGINE_CACHE[key] = eng
+                return eng
+        except Exception:
+            pass
+    eng = RapidOCR()
+    _RAPIDOCR_ENGINE_CACHE[key] = eng
+    return eng
+
+
+def suppress_static_edge_tokens(
+    window_token_lists: Sequence[Sequence[Tuple[str, float]]],
+    min_windows: int = 5,
+    min_ratio: float = 0.35,
+) -> List[List[str]]:
+    """
+    无硬编码坐标/平台名的「高频常驻边缘词块抑制」：
+    统计跨时间窗在左右边缘（cx < 0.28 或 cx > 0.72）反复出现且文本高度相似的短词块
+    （例如固定水印/角标/频道号，即使被 OCR 稳定误识为固定串如“并营号”），自动剔除；
+    动态水印或低频正常字幕词块不做误删。
+    输入：每个窗口对应的 [(text, cx_norm), ...] 列表。
+    """
+    n_win = len(window_token_lists)
+    if n_win < min_windows:
+        return [[t for t, _ in toks] for toks in window_token_lists]
+
+    # 仅收集位于左右边缘区域的短词块做跨窗模糊聚类
+    clusters: List[Tuple[str, str, set[int]]] = []  # (side, rep_norm, win_ids)
+    for wi, toks in enumerate(window_token_lists):
+        for txt, cx in toks:
+            if 0.28 <= cx <= 0.72:
+                continue
+            side = "L" if cx < 0.28 else "R"
+            norm = normalize_sub_text(txt)
+            if not (1 <= len(norm) <= 14):
+                continue
+            matched_ci = -1
+            for ci, (c_side, c_rep, _) in enumerate(clusters):
+                if c_side != side:
+                    continue
+                if norm == c_rep or (len(norm) >= 2 and len(c_rep) >= 2 and (norm in c_rep or c_rep in norm)):
+                    matched_ci = ci
+                    break
+                if max(len(norm), len(c_rep)) >= 2:
+                    if difflib.SequenceMatcher(None, norm, c_rep).ratio() >= 0.62:
+                        matched_ci = ci
+                        break
+            if matched_ci >= 0:
+                clusters[matched_ci][2].add(wi)
+            else:
+                clusters.append((side, norm, {wi}))
+
+    min_hits = max(4, int(math.ceil(n_win * min_ratio)))
+    static_reps: List[Tuple[str, str]] = [
+        (side, rep) for side, rep, wids in clusters if len(wids) >= min_hits
+    ]
+    if not static_reps:
+        return [[t for t, _ in toks] for toks in window_token_lists]
+
+    def _is_static_edge(txt: str, cx: float) -> bool:
+        if 0.28 <= cx <= 0.72:
+            return False
+        side = "L" if cx < 0.28 else "R"
+        norm = normalize_sub_text(txt)
+        if not (1 <= len(norm) <= 16):
+            return False
+        for s_side, s_rep in static_reps:
+            if s_side != side:
+                continue
+            if norm == s_rep:
+                return True
+            if len(norm) >= 2 and len(s_rep) >= 2 and (norm in s_rep or s_rep in norm):
+                return True
+            if difflib.SequenceMatcher(None, norm, s_rep).ratio() >= 0.62:
+                return True
+        return False
+
+    cleaned: List[List[str]] = []
+    for toks in window_token_lists:
+        kept = [txt for txt, cx in toks if not _is_static_edge(txt, cx)]
+        cleaned.append(kept)
+    return cleaned
+
+
+def batch_ocr_images_with_boxes(
+    crop_paths: Sequence[Path],
+    lang_tag: str = "zh-Hans-CN",
+    device: str = "auto",
+) -> Tuple[List[List[Tuple[str, float]]], str]:
+    """批量 OCR 并返回每张图的 [(text, cx_norm), ...] 词块列表；无框引擎默认 cx_norm=0.5。"""
+    if not crop_paths:
+        return [], "none"
+
+    try:
+        engine = _get_rapidocr_engine(device=device)
+        all_tokens: List[List[Tuple[str, float]]] = []
+        for p in crop_paths:
+            img_arr = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
+            img_w = float(img_arr.shape[1]) if (img_arr is not None and img_arr.size > 0) else 1.0
+            res, _ = engine(img_arr if img_arr is not None else str(p))  # type: ignore[operator]
+            toks: List[Tuple[str, float]] = []
+            if res:
+                # 按从左到右排序拼接，保留水平中心归一化坐标
+                parsed: List[Tuple[float, str]] = []
+                for item in res:
+                    if float(item[2]) < 0.55:
+                        continue
+                    txt = str(item[1] or "").strip()
+                    if not txt:
+                        continue
+                    box = item[0]
+                    try:
+                        xs = [float(pt[0]) for pt in box]
+                        cx_norm = max(0.0, min(1.0, (sum(xs) / max(1, len(xs))) / max(1.0, img_w)))
+                    except Exception:
+                        cx_norm = 0.5
+                    parsed.append((cx_norm, txt))
+                parsed.sort(key=lambda x: x[0])
+                toks = [(t, cx) for cx, t in parsed]
+            all_tokens.append(toks)
+        return all_tokens, "RapidOCR"
+    except ImportError:
+        pass
+    except Exception as exc:
+        log_info(f"      [OCR] RapidOCR 执行异常，回退系统 OCR: {exc}")
+
+    texts, eng = _batch_ocr_windows_native(crop_paths, lang_tag=lang_tag)
+    return [[(t, 0.5)] if t else [] for t in texts], eng
+
+
+def batch_ocr_images(
+    crop_paths: Sequence[Path],
+    lang_tag: str = "zh-Hans-CN",
+    device: str = "auto",
+) -> Tuple[List[str], str]:
+    if not crop_paths:
+        return [], "none"
+    tok_lists, eng = batch_ocr_images_with_boxes(crop_paths, lang_tag=lang_tag, device=device)
+    return [clean_ocr_text(" ".join(t for t, _ in toks)) for toks in tok_lists], eng
+
+
+def _batch_ocr_windows_native(crop_paths: Sequence[Path], lang_tag: str = "zh-Hans-CN") -> Tuple[List[str], str]:
+    if os.name == "nt":
+        manifest_dir = crop_paths[0].parent
+        list_file = manifest_dir / "ocr_inputs.json"
+        out_file = manifest_dir / "ocr_outputs.json"
+        list_file.write_text(json.dumps([str(p) for p in crop_paths], ensure_ascii=False), encoding="utf-8")
+
+        ps_script = rf"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language,Windows.Foundation,ContentType=WindowsRuntime]
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0]
+
+function Await($WinRtTask, $ResultType) {{
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    return $netTask.Result
+}}
+
+$lang = New-Object Windows.Globalization.Language('{lang_tag}')
+if (-not [Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) {{
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+}} else {{
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+}}
+
+if ($null -eq $engine) {{
+    '[]' | Set-Content -LiteralPath '{str(out_file).replace("'", "''")}' -Encoding UTF8
+    exit 0
+}}
+
+$paths = Get-Content -LiteralPath '{str(list_file).replace("'", "''")}' -Raw -Encoding UTF8 | ConvertFrom-Json
+$results = New-Object System.Collections.Generic.List[string]
+
+foreach ($p in $paths) {{
+    $fs = [System.IO.File]::OpenRead($p)
+    try {{
+        $winrtStream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
+        $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($winrtStream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $ocrRes = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    }} finally {{
+        $fs.Dispose()
+    }}
+    $results.Add($ocrRes.Text)
+}}
+
+ConvertTo-Json -InputObject @($results) -Compress | Set-Content -LiteralPath '{str(out_file).replace("'", "''")}' -Encoding UTF8
+"""
+        ps_file = manifest_dir / "run_win_ocr.ps1"
+        ps_file.write_text(ps_script, encoding="utf-8-sig")
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_file)],
+                capture_output=True, timeout=180, check=True,
+            )
+            if out_file.exists():
+                raw_json = json.loads(out_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw_json, str):
+                    raw_json = [raw_json]
+                if len(raw_json) == len(crop_paths):
+                    return [clean_ocr_text(t or "") for t in raw_json], "Windows 原生 OCR"
+                if not raw_json:
+                    log_info("      [OCR] Windows 原生 OCR 未检测到可用语言包，已自动跳过硬字幕识别。")
+                    return ["" for _ in crop_paths], "Windows 原生 OCR (无可用语言包)"
+        except Exception as exc:
+            log_info(f"      [OCR] Windows 原生 OCR 执行异常，已降级跳过: {exc}")
+            return ["" for _ in crop_paths], "Windows 原生 OCR (已跳过)"
+
+    return ["" for _ in crop_paths], "none"
+
+
+def prepare_subtitle_variants(crops: Sequence[np.ndarray]) -> List[np.ndarray]:
+    base = crops[0]
+    target_h = max(144, min(220, base.shape[0] * 2))
+
+    def upscale_pad(img: np.ndarray, border_val: Tuple[int, int, int]) -> np.ndarray:
+        scale = target_h / max(1, img.shape[0])
+        resized = cv2.resize(img, (max(32, int(round(img.shape[1] * scale))), target_h), interpolation=cv2.INTER_LANCZOS4)
+        return cv2.copyMakeBorder(resized, 22, 22, 28, 28, cv2.BORDER_CONSTANT, value=border_val)
+
+    if len(crops) >= 3:
+        stack = np.stack([cv2.resize(c, (base.shape[1], base.shape[0])) for c in crops], axis=0)
+        med = np.median(stack, axis=0).astype(np.uint8)
+    else:
+        med = base
+
+    variants = [upscale_pad(med, (24, 24, 24))]
+    hsv = cv2.cvtColor(med, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    # 覆盖短视频最常见的白字/亮黄字/亮青字 + 深色描边样式
+    is_white = (v_ch >= 185) & (s_ch <= 95)
+    is_yellow = (h_ch >= 14) & (h_ch <= 42) & (s_ch >= 85) & (v_ch >= 185)
+    is_cyan = (h_ch >= 78) & (h_ch <= 105) & (s_ch >= 75) & (v_ch >= 185)
+    bright_mask = (is_white | is_yellow | is_cyan).astype(np.uint8) * 255
+    dark_mask = (v_ch <= 110).astype(np.uint8) * 255
+    near_dark = cv2.dilate(dark_mask, _KERNEL_DILATE_11)
+    text_region = cv2.dilate(cv2.bitwise_and(bright_mask, near_dark), _KERNEL_DILATE_3)
+    ink_ratio = float(np.count_nonzero(text_region)) / max(1, text_region.size)
+    if 0.008 <= ink_ratio <= 0.42:
+        # 用 HSV 亮度 V 通道做柔和反色，让亮黄/亮青文字也能呈现高对比度深色笔画
+        val_f = v_ch.astype(np.float32)
+        soft_inv = np.clip((248.0 - val_f) * 1.55, 0.0, 255.0).astype(np.uint8)
+        doc = np.where(text_region > 0, soft_inv, 255).astype(np.uint8)
+        variants.append(upscale_pad(cv2.cvtColor(doc, cv2.COLOR_GRAY2BGR), (255, 255, 255)))
+
+    # 白底细黑描边白字专用变体：仅在纯白高亮背景占比 >= 32% 且存在细黑描边时触发
+    pure_white_bg = float(np.mean((v_ch >= 225) & (s_ch <= 35)))
+    dark_stroke_ratio = float(np.mean(v_ch <= 95))
+    if pure_white_bg >= 0.32 and 0.006 <= dark_stroke_ratio <= 0.18:
+        stroke_bin = (v_ch <= 105).astype(np.uint8) * 255
+        stroke_closed = cv2.morphologyEx(stroke_bin, cv2.MORPH_CLOSE, _KERNEL_OPEN_3)
+        white_doc = cv2.bitwise_not(stroke_closed)
+        variants.append(upscale_pad(cv2.cvtColor(white_doc, cv2.COLOR_GRAY2BGR), (255, 255, 255)))
+    return variants
+
+
+def should_augment_ocr_with_asr(
+    ocr_cues: Sequence[SubtitleCue],
+    audio: AudioAnalysis,
+    effective_span: float,
+) -> bool:
+    """
+    判断在 --asr auto 模式下，硬字幕 OCR 结果是否覆盖严重残缺、值得用本地 ASR 补全协同。
+    """
+    if not audio.has_audio:
+        return False
+    if not ocr_cues:
+        return True
+    if effective_span < 15.0 or audio.active_ratio < 0.42:
+        return False
+    covered_dur = sum(max(0.0, c.end - c.start) for c in ocr_cues)
+    cov_ratio = covered_dur / max(1.0, effective_span)
+    total_chars = sum(len(normalize_sub_text(c.text)) for c in ocr_cues)
+    chars_per_10s = total_chars / max(1.0, effective_span / 10.0)
+    return (cov_ratio < 0.28) or (chars_per_10s < 20.0)
+
+
+def extract_hard_subs_and_title(
+    video_path: Path,
+    metrics: Sequence[FrameMetric],
+    video_info: dict,
+    sub_band: Tuple[float, float],
+    preset: PresetConfig,
+    need_hard_subs: bool,
+    ocr_lang: str = "zh-Hans-CN",
+    scratch_dir: Optional[Path] = None,
+    sub_band_strict: bool = True,
+    device: str = "auto",
+) -> Tuple[List[SubtitleCue], str, str]:
+    sharp_metrics = [m for m in metrics if not m.is_blur] or list(metrics)
+    is_vertical = bool(video_info.get("is_vertical"))
+    eff_span = float(
+        video_info.get("effective_span")
+        or (sharp_metrics[-1].timestamp - sharp_metrics[0].timestamp if len(sharp_metrics) >= 2 else 0.0)
+    )
+    max_ocr_wins = compute_dynamic_ocr_max_windows(eff_span)
+
+    sub_windows: List[Tuple[float, float, List[int]]] = []
+    if need_hard_subs and sharp_metrics:
+        ink_ratios = [
+            (
+                float(np.count_nonzero(m.sub_edge_map)) / max(1, m.sub_edge_map.size)
+                if m.sub_edge_map is not None
+                else float(m.sub_ink_ratio)
+            )
+            for m in sharp_metrics
+        ]
+        ink_thresh = 0.012 if (sub_band_strict or not is_vertical) else 0.018
+        has_ink = [r >= ink_thresh for r in ink_ratios]
+        sample_dt = max(0.08, (sharp_metrics[-1].timestamp - sharp_metrics[0].timestamp) / max(1, len(sharp_metrics) - 1))
+
+        i, m_len = 0, len(sharp_metrics)
+        while i < m_len:
+            if not has_ink[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < m_len and has_ink[j + 1]:
+                e_a, e_b = sharp_metrics[j].sub_edge_map, sharp_metrics[j + 1].sub_edge_map
+                if e_a is not None and e_b is not None:
+                    ediff = float(np.mean(cv2.absdiff(e_a, e_b))) / 255.0
+                else:
+                    ediff = float(sharp_metrics[j + 1].sub_edge_diff)
+                if ediff >= 0.055 or (sharp_metrics[j + 1].timestamp - sharp_metrics[i].timestamp >= 2.2):
+                    break
+                j += 1
+            win_slice = sharp_metrics[i:j + 1]
+            if len(win_slice) >= 3:
+                picks = [win_slice[len(win_slice) // 4], win_slice[len(win_slice) // 2], win_slice[(len(win_slice) * 3) // 4]]
+            else:
+                picks = [max(win_slice, key=lambda x: x.sharpness)]
+            sub_windows.append((win_slice[0].timestamp, win_slice[-1].timestamp + sample_dt, [p.frame_idx for p in picks]))
+            i = j + 1
+
+    # 当自动探测未命中且窗口较多时，采用“两步探针 OCR”：
+    # 先均匀探针 6 窗，命中 >=2 条有效字幕则全量提取（窗口上限随有效时长平滑缩放）
+    full_sub_windows = list(sub_windows)
+    probe_mode = (not sub_band_strict) and len(full_sub_windows) > 8
+    if probe_mode:
+        probe_pos = sorted({int(x) for x in np.linspace(0, len(full_sub_windows) - 1, 6, dtype=int)})
+        first_windows = [full_sub_windows[pi] for pi in probe_pos]
+    else:
+        probe_pos = []
+        if len(full_sub_windows) > max_ocr_wins:
+            keep_pos = sorted({int(x) for x in np.linspace(0, len(full_sub_windows) - 1, max_ocr_wins, dtype=int)})
+            first_windows = [full_sub_windows[ki] for ki in keep_pos]
+        else:
+            first_windows = full_sub_windows
+
+    title_indices: List[int] = []
+    if preset.extract_top_title and is_vertical and len(sharp_metrics) >= 3:
+        for frac in (0.15, 0.50, 0.85):
+            title_indices.append(sharp_metrics[int(frac * (len(sharp_metrics) - 1))].frame_idx)
+
+    needed = list(title_indices)
+    for _, _, idxs in first_windows:
+        needed.extend(idxs)
+    if not needed:
+        return [], "", ""
+
+    w_full, h_full = video_info["width"], video_info["height"]
+    # 放宽横屏左右裁切（不硬砍角标区，改由跨窗高频常驻边缘词块抑制自适应过滤静态角标/水印）
+    sx1 = int(w_full * 0.04)
+    sx2 = int(w_full * (0.86 if is_vertical else 0.96))
+    sy1, sy2 = int(h_full * sub_band[0]), int(h_full * sub_band[1])
+
+    def _run_window_ocr(
+        win_list: Sequence[Tuple[float, float, List[int]]],
+        fmap: Dict[int, np.ndarray],
+        tmp_path: Path,
+        prefix: str,
+        extra_title_idxs: Sequence[int] = (),
+    ) -> Tuple[List[Tuple[float, float, List[Tuple[str, float]]]], List[str], str]:
+        crop_paths: List[Path] = []
+        sub_variant_slices: List[Tuple[float, float, int, int]] = []
+        for wi, (st, et, idxs) in enumerate(win_list):
+            crops = [fmap[fi][sy1:sy2, sx1:sx2] for fi in idxs if fi in fmap and fmap[fi][sy1:sy2, sx1:sx2].size > 0]
+            if not crops:
+                continue
+            p_start = len(crop_paths)
+            for vi, var_img in enumerate(prepare_subtitle_variants(crops)):
+                cp = tmp_path / f"{prefix}_{wi:04d}_v{vi}.png"
+                imwrite_unicode(cp, var_img)
+                crop_paths.append(cp)
+            sub_variant_slices.append((st, et, p_start, len(crop_paths)))
+
+        title_variant_slices: List[Tuple[int, int]] = []
+        if extra_title_idxs:
+            ty1, ty2 = int(h_full * preset.top_title_band[0]), int(h_full * preset.top_title_band[1])
+            for ti, fi in enumerate(extra_title_idxs):
+                frm = fmap.get(fi)
+                if frm is None:
+                    continue
+                tc = frm[ty1:ty2, int(w_full * 0.04):int(w_full * 0.96)]
+                if tc.size == 0:
+                    continue
+                t_start = len(crop_paths)
+                for vi, var_img in enumerate(prepare_subtitle_variants([tc])):
+                    cp = tmp_path / f"title_{ti}_v{vi}.png"
+                    imwrite_unicode(cp, var_img)
+                    crop_paths.append(cp)
+                title_variant_slices.append((t_start, len(crop_paths)))
+
+        tok_lists, eng = batch_ocr_images_with_boxes(crop_paths, lang_tag=ocr_lang, device=device)
+        out_win_tokens: List[Tuple[float, float, List[Tuple[str, float]]]] = []
+        for st, et, p_start, p_end in sub_variant_slices:
+            best_toks: List[Tuple[str, float]] = []
+            best_sc = -1e9
+            for ci, k in enumerate(range(p_start, p_end)):
+                toks = tok_lists[k]
+                if not toks:
+                    continue
+                joined = clean_ocr_text(" ".join(t for t, _ in toks))
+                sc = score_ocr_candidate(joined) + (0.5 if ci == 0 else 0.0)
+                if sc > best_sc:
+                    best_sc, best_toks = sc, toks
+            if best_toks and best_sc >= 3.5:
+                out_win_tokens.append((st, et, best_toks))
+
+        out_tcands: List[str] = []
+        for t_start, t_end in title_variant_slices:
+            best_t, best_tsc = "", -1e9
+            for vi, k in enumerate(range(t_start, t_end)):
+                joined = clean_ocr_text(" ".join(t for t, _ in tok_lists[k]))
+                if not joined:
+                    continue
+                sc = score_ocr_candidate(joined) + (0.5 if vi == 0 else 0.0)
+                if sc > best_tsc:
+                    best_tsc, best_t = sc, joined
+            if best_tsc >= 4.0 and not is_platform_noise_text(best_t):
+                out_tcands.append(best_t)
+        return out_win_tokens, out_tcands, eng
+
+    def _tokens_to_cues(win_tok_items: Sequence[Tuple[float, float, List[Tuple[str, float]]]]) -> List[SubtitleCue]:
+        if not win_tok_items:
+            return []
+        suppressed = suppress_static_edge_tokens([item[2] for item in win_tok_items])
+        res_cues: List[SubtitleCue] = []
+        for (st, et, _), kept_parts in zip(win_tok_items, suppressed):
+            txt = clean_ocr_text(" ".join(kept_parts))
+            if txt and score_ocr_candidate(txt) >= 3.5:
+                res_cues.append(SubtitleCue(start=st, end=et, text=txt))
+        return res_cues
+
+    frame_map = extract_exact_frames(video_path, needed)
+    with tempfile.TemporaryDirectory(dir=str(scratch_dir or video_path.parent), prefix=".ocr_tmp_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        win_tokens, t_cands, engine_name = _run_window_ocr(
+            first_windows, frame_map, tmp_path, prefix="sub", extra_title_idxs=title_indices
+        )
+        if probe_mode:
+            probe_cues = _tokens_to_cues(win_tokens)
+            probe_valid = [
+                c for c in merge_duplicate_cues(probe_cues)
+                if score_ocr_candidate(c.text) >= 4.5 and len(normalize_sub_text(c.text)) >= 3
+            ]
+            if len(probe_valid) >= 2:
+                probe_set = set(probe_pos)
+                rem_windows = [full_sub_windows[k] for k in range(len(full_sub_windows)) if k not in probe_set]
+                rem_cap = max(45, max_ocr_wins - len(probe_pos))
+                if len(rem_windows) > rem_cap:
+                    keep_r = sorted({int(x) for x in np.linspace(0, len(rem_windows) - 1, rem_cap, dtype=int)})
+                    rem_windows = [rem_windows[kr] for kr in keep_r]
+                rem_needed = [fi for _, _, idxs in rem_windows for fi in idxs if fi not in frame_map]
+                if rem_needed:
+                    frame_map.update(extract_exact_frames(video_path, rem_needed))
+                more_tokens, _, eng2 = _run_window_ocr(rem_windows, frame_map, tmp_path, prefix="sub2")
+                if eng2 and eng2 != "none":
+                    engine_name = eng2
+                win_tokens.extend(more_tokens)
+                win_tokens.sort(key=lambda item: item[0])
+                sub_band_strict = True
+
+    raw_cues = _tokens_to_cues(win_tokens)
+    cues = merge_duplicate_cues(raw_cues)
+    if cues and (not sub_band_strict):
+        cues = [c for c in cues if (c.end - c.start >= 0.25 and len(normalize_sub_text(c.text)) >= 3)]
+
+    top_title = ""
+    if len(t_cands) >= 2:
+        for a_i in range(len(t_cands)):
+            for b_i in range(a_i + 1, len(t_cands)):
+                sim = difflib.SequenceMatcher(None, normalize_sub_text(t_cands[a_i]), normalize_sub_text(t_cands[b_i])).ratio()
+                if sim >= 0.78:
+                    top_title = max((t_cands[a_i], t_cands[b_i]), key=score_ocr_candidate)
+                    break
+            if top_title:
+                break
+
+    src_label = f"画面硬字幕 ({engine_name})" if cues else ""
+    return cues, src_label, top_title
+
+
+# ============================================================================
+# 第三阶段：视觉 + 字幕 + 音频 + Query 联合抽帧规划
+# ============================================================================
+
+def pick_sharpest_metric(candidates: Sequence[FrameMetric]) -> FrameMetric:
+    sharp_only = [m for m in candidates if not m.is_blur]
+    pool = sharp_only if sharp_only else list(candidates)
+    non_blank = [
+        m for m in pool
+        if (
+            (20.0 < float(np.mean(m.small_gray)) < 238.0 or float(np.std(m.small_gray)) >= 20.0)
+            if m.small_gray is not None
+            else (20.0 < m.mean_gray < 238.0 or m.std_gray >= 20.0)
+        )
+    ]
+    if non_blank:
+        pool = non_blank
+    return max(pool, key=lambda m: m.sharpness)
+
+
+def cues_overlapping(cues: Sequence[SubtitleCue], start: float, end: float, pad: float = 0.20) -> List[SubtitleCue]:
+    if end - start >= 0.4:
+        return [c for c in cues if (min(c.end, end) - max(c.start, start)) >= 0.25]
+    return [c for c in cues if c.end >= start - pad and c.start <= end + pad]
+
+
+def audio_peaks_in(audio: AudioAnalysis, start: float, end: float, pad: float = 0.25) -> List[AudioPeak]:
+    if not audio.has_audio or not audio.peaks:
+        return []
+    return [p for p in audio.peaks if start - pad <= p.timestamp <= end + pad]
+
+
+def compute_adaptive_max_images(
+    preset: PresetConfig,
+    content_duration: float,
+    hard_cuts: int,
+    soft_cuts: int,
+) -> int:
+    """未手动指定 --max-images 时，根据有效时长与镜头切换密度温和扩容图片预算"""
+    base = preset.max_images
+    total_cuts = hard_cuts + soft_cuts
+    if preset.name == "short":
+        bonus = (
+            (1 if content_duration >= 28.0 else 0)
+            + (1 if content_duration >= 55.0 else 0)
+            + (1 if total_cuts >= 10 else 0)
+            + (1 if total_cuts >= 18 else 0)
+        )
+        return min(10, base + bonus)
+    if preset.name == "slides":
+        bonus = int(min(6, round(max(0, total_cuts - 6) * 0.45)))
+        return min(18, base + bonus)
+    if preset.name == "vlog":
+        bonus = (
+            (1 if content_duration >= 120.0 else 0)
+            + (1 if total_cuts >= 12 else 0)
+            + (2 if total_cuts >= 24 else 0)
+        )
+        return min(12, base + bonus)
+    dur_bonus = int(min(4, round(math.log1p(max(0.0, content_duration) / 600.0) * 1.8)))
+    cut_bonus = 2 if total_cuts >= 35 else (1 if total_cuts >= 20 else 0)
+    return min(18, base + max(dur_bonus, cut_bonus))
+
+
+def plan_visual_digest(
+    metrics: Sequence[FrameMetric],
+    video_info: dict,
+    cues: Sequence[SubtitleCue],
+    audio: AudioAnalysis,
+    preset: PresetConfig,
+    max_images: int,
+    grid_spec: str = "auto",
+) -> List[DigestItem]:
+    if not metrics:
+        return []
+
+    n = len(metrics)
+    hist_diffs = np.array([m.hist_diff for m in metrics], dtype=np.float64)
+    motion_arr = np.array([m.local_motion for m in metrics], dtype=np.float64)
+    scene_cut_mask = (hist_diffs >= preset.scene_cut_threshold) | np.array([m.is_soft_cut for m in metrics], dtype=bool)
+
+    k_sz = min(5, max(1, int(round(preset.sample_fps * 0.35))))
+    smooth_motion = np.convolve(motion_arr, np.ones(k_sz) / k_sz, mode="same") if k_sz > 1 else motion_arr.copy()
+
+    burst_thresh = max(preset.abs_motion_floor, float(np.median(smooth_motion) + 0.85 * np.std(smooth_motion)))
+    bridge_gap = max(2, int(round(preset.sample_fps * 0.45)))
+    active_mask = (smooth_motion >= burst_thresh) & (~scene_cut_mask)
+
+    burst_ranges: List[Tuple[int, int, float, str]] = []
+    i = 0
+    while i < n:
+        if active_mask[i]:
+            j = i
+            while j + 1 < n:
+                found_next = -1
+                for step_k in range(1, bridge_gap + 1):
+                    cand_j = j + step_k
+                    if cand_j >= n or scene_cut_mask[cand_j]:
+                        break
+                    if active_mask[cand_j]:
+                        found_next = cand_j
+                        break
+                if found_next < 0:
+                    break
+                j = found_next
+
+            valid_roi_cnt = sum(1 for k in range(i, j + 1) if (not metrics[k].is_blur) and metrics[k].motion_bbox is not None)
+            dur = metrics[j].timestamp - metrics[i].timestamp
+            if dur >= preset.min_burst_duration and valid_roi_cnt >= 3:
+                energy = float(np.sum(smooth_motion[i:j + 1]))
+                tags = ["高能连续动作"]
+                if preset.subtitle_guided and cues:
+                    ov = cues_overlapping(cues, metrics[i].timestamp, metrics[j].timestamp)
+                    qhits = sorted({q for c in ov for q in c.query_hits})
+                    kws = sorted({kw for c in ov for kw in c.matched_keywords})
+                    if qhits:
+                        energy *= 1.80
+                        tags.append(f"提问命中（{'/'.join(qhits[:2])}）")
+                    elif kws:
+                        energy *= 1.45
+                        tags.append(f"字幕关键词（{'/'.join(kws[:2])}）")
+                if preset.audio_guided and audio_peaks_in(audio, metrics[i].timestamp, metrics[j].timestamp):
+                    energy *= 1.30
+                    tags.append("音频波峰")
+                max_qsim = max((metrics[k].query_sim for k in range(i, j + 1)), default=0.0)
+                if max_qsim > 0.55:
+                    energy *= 1.0 + 0.6 * max_qsim
+                    tags.append("语义相关")
+                burst_ranges.append((i, j, energy, " + ".join(tags)))
+            i = j + 1
+        else:
+            i += 1
+
+    total_cuts = int(video_info.get("hard_cuts_count", 0)) + int(video_info.get("soft_cuts_count", 0))
+    if not preset.allow_grids:
+        max_grids = 0
+    elif max_images >= 6 and total_cuts >= 12:
+        # 高密度快剪视频限制拼图占比，把更多名额留给分散覆盖各镜头的高清单帧
+        max_grids = max(1, min(4, max_images // 3))
+    else:
+        max_grids = max(1, max_images // 2) if max_images >= 2 else 1
+    selected_bursts = sorted(burst_ranges, key=lambda x: x[2], reverse=True)[:max_grids] if max_grids > 0 else []
+    selected_bursts.sort(key=lambda x: x[0])
+
+    planned_grids: List[DigestItem] = []
+    covered_mask = np.zeros(n, dtype=bool)
+    ignore_bands = video_info.get("ignore_bands") or ()
+
+    def local_visual_diff(m_a: FrameMetric, m_b: FrameMetric) -> float:
+        if m_a.small_gray is not None and m_b.small_gray is not None:
+            d = compute_masked_absdiff(m_a.small_gray, m_b.small_gray, ignore_bands=ignore_bands)
+        elif m_a.thumb_gray is not None and m_b.thumb_gray is not None:
+            ta, tb = m_a.thumb_gray, m_b.thumb_gray
+            if ta.shape != tb.shape:
+                tb = cv2.resize(tb, (ta.shape[1], ta.shape[0]), interpolation=cv2.INTER_AREA)
+            d = cv2.absdiff(ta, tb)
+            if ignore_bands:
+                th = d.shape[0]
+                for y1, y2 in ignore_bands:
+                    d[max(0, int(th * y1)):min(th, int(th * y2)), :] = 0
+        else:
+            return hist_distance(m_a.hist, m_b.hist)
+        clean = np.where(d >= 24, d, 0).astype(np.uint8)
+        flat = clean.ravel()
+        top_k = max(1, int(flat.size * 0.025))
+        return float(np.mean(np.partition(flat, -top_k)[-top_k:])) / 255.0
+
+    # slides 翻页模式：补充检测同背景板 PPT 仅文字/图表变更的翻页边界
+    if preset.name == "slides":
+        for k in range(1, n):
+            if scene_cut_mask[k] or metrics[k].is_blur:
+                continue
+            prev_k = k - 1
+            while prev_k > 0 and metrics[prev_k].is_blur:
+                prev_k -= 1
+            if local_visual_diff(metrics[prev_k], metrics[k]) >= 0.055:
+                scene_cut_mask[k] = True
+
+    for bi, (s_i, e_i, _, reason) in enumerate(selected_bursts):
+        left_limit = 0
+        for k in range(s_i, 0, -1):
+            if scene_cut_mask[k] or covered_mask[k - 1]:
+                left_limit = k
+                break
+        right_limit = n - 1
+        next_s = selected_bursts[bi + 1][0] - 1 if bi + 1 < len(selected_bursts) else n - 1
+        for k in range(e_i + 1, min(n, next_s + 1)):
+            if scene_cut_mask[k]:
+                right_limit = k - 1
+                break
+            right_limit = k
+
+        exp_s, exp_e = s_i, e_i
+        while (metrics[exp_e].timestamp - metrics[exp_s].timestamp) < preset.min_grid_span:
+            moved = False
+            if exp_s > left_limit:
+                exp_s -= 1
+                moved = True
+            if (metrics[exp_e].timestamp - metrics[exp_s].timestamp) < preset.min_grid_span and exp_e < right_limit:
+                exp_e += 1
+                moved = True
+            if not moved:
+                break
+
+        covered_mask[exp_s:exp_e + 1] = True
+        sub_metrics = [metrics[k] for k in range(exp_s, exp_e + 1) if not metrics[k].is_blur] or list(metrics[exp_s:exp_e + 1])
+
+        span_dur = max(0.01, sub_metrics[-1].timestamp - sub_metrics[0].timestamp)
+        effective_samples = min(len(sub_metrics), max(2, int(span_dur / 0.16) + 1))
+        rows, cols = choose_optimal_grid_layout(video_info["width"], video_info["height"], effective_samples, grid_spec)
+        bins = np.array_split(np.arange(len(sub_metrics)), min(rows * cols, len(sub_metrics)))
+        chosen = [pick_sharpest_metric([sub_metrics[idx] for idx in b]) for b in bins if len(b) > 0]
+
+        planned_grids.append(
+            DigestItem(
+                kind="grid",
+                start_time=chosen[0].timestamp,
+                end_time=chosen[-1].timestamp,
+                frame_indices=[m.frame_idx for m in chosen],
+                timestamps=[m.timestamp for m in chosen],
+                grid_rows=rows,
+                grid_cols=cols,
+                roi_boxes=[m.motion_bbox for m in chosen],
+                description=f"时序动作拼图 ({rows}×{cols}，共 {len(chosen)} 帧)",
+                trigger_reason=reason,
+            )
+        )
+
+    shot_ids = np.cumsum(scene_cut_mask.astype(np.int32))
+    steady_shots: List[Tuple[int, int]] = []
+    idx = 0
+    while idx < n:
+        if not covered_mask[idx]:
+            end_i = idx
+            while end_i + 1 < n and not covered_mask[end_i + 1] and not scene_cut_mask[end_i + 1]:
+                end_i += 1
+            if metrics[end_i].timestamp - metrics[idx].timestamp >= 0.25 or not planned_grids:
+                steady_shots.append((idx, end_i))
+            idx = end_i + 1
+        else:
+            idx += 1
+
+    kf_budget = max(1, max_images - len(planned_grids))
+    unique_candidates: List[Tuple[float, DigestItem, FrameMetric]] = []
+    revisit_items: List[DigestItem] = []
+    seen_pool: List[Tuple[DigestItem, FrameMetric, int]] = []
+
+    metric_by_fidx: Dict[int, FrameMetric] = {m.frame_idx: m for m in metrics}
+    grid_endpoints: List[FrameMetric] = []
+    for g in planned_grids:
+        for fi in (g.frame_indices[0], g.frame_indices[-1]):
+            gm = metric_by_fidx.get(fi)
+            if gm is not None:
+                grid_endpoints.append(gm)
+
+    def _is_solid_card(m: FrameMetric) -> bool:
+        if m.small_gray is not None:
+            g = m.small_gray
+            return float(np.mean(g < 48)) >= 0.52 or float(np.mean(g > 228)) >= 0.52
+        return m.dark_ratio >= 0.52 or m.white_ratio >= 0.52
+
+    for s_i, e_i in steady_shots:
+        shot_metrics = metrics[s_i:e_i + 1]
+        rep = pick_sharpest_metric(shot_metrics)
+        cur_shot_id = int(shot_ids[s_i])
+        shot_dur = metrics[e_i].timestamp - metrics[s_i].timestamp
+
+        # 跳过紧邻已有拼图首/尾格且画面高度重复的静态碎片（避免 keyframe 重复 grid #1 / #N）
+        dup_with_grid = False
+        for gm in grid_endpoints:
+            if abs(rep.timestamp - gm.timestamp) <= 1.0:
+                if hist_distance(rep.hist, gm.hist) < max(preset.dedup_threshold, 0.18):
+                    if local_visual_diff(rep, gm) < 0.065:
+                        dup_with_grid = True
+                        break
+        if dup_with_grid:
+            continue
+
+        matched_item: Optional[DigestItem] = None
+        if preset.global_dedup and seen_pool:
+            rep_solid = _is_solid_card(rep)
+            for prev_it, prev_m, prev_sid in seen_pool:
+                if hist_distance(rep.hist, prev_m.hist) < preset.dedup_threshold:
+                    if cur_shot_id != prev_sid:
+                        # 纯黑/纯白高占比文字卡/对比图或 slides 同模板翻页，额外校验局部像素差
+                        if preset.name == "slides":
+                            if local_visual_diff(rep, prev_m) >= 0.045:
+                                continue
+                        elif rep_solid or _is_solid_card(prev_m):
+                            if local_visual_diff(rep, prev_m) >= 0.085:
+                                continue
+                        matched_item = prev_it
+                        break
+                    if local_visual_diff(rep, prev_m) < 0.045:
+                        matched_item = prev_it
+                        break
+
+        if matched_item is not None:
+            revisit_items.append(
+                DigestItem(
+                    kind="revisit",
+                    start_time=metrics[s_i].timestamp,
+                    end_time=metrics[e_i].timestamp,
+                    frame_indices=[rep.frame_idx],
+                    timestamps=[rep.timestamp],
+                    anchor_hist=rep.hist,
+                    description="重复切回镜头（已自动去重省流）",
+                    trigger_reason=f"与 {format_timestamp(matched_item.start_time, False)} 画面高度相似",
+                )
+            )
+            continue
+
+        weight = shot_dur + 0.8
+        tags: List[str] = []
+        if preset.subtitle_guided and cues:
+            ov = cues_overlapping(cues, metrics[s_i].timestamp, metrics[e_i].timestamp)
+            qhits = sorted({q for c in ov for q in c.query_hits})
+            kws = sorted({kw for c in ov for kw in c.matched_keywords})
+            if qhits:
+                weight += 4.5
+                tags.append(f"提问命中（{'/'.join(qhits[:2])}）")
+            elif kws:
+                weight += 2.5
+                tags.append(f"字幕关键词（{'/'.join(kws[:2])}）")
+        if preset.audio_guided and audio_peaks_in(audio, metrics[s_i].timestamp, metrics[e_i].timestamp):
+            weight += 1.4
+            tags.append("音频波峰")
+        max_qsim = max((m.query_sim for m in shot_metrics), default=0.0)
+        if max_qsim > 0.55:
+            weight += 3.5 * max_qsim
+            tags.append("语义相关")
+
+        reason = ("重点镜头 + " + " + ".join(tags)) if tags else "独立镜头高清定场帧"
+        item = DigestItem(
+            kind="keyframe",
+            start_time=rep.timestamp,
+            end_time=rep.timestamp,
+            frame_indices=[rep.frame_idx],
+            timestamps=[rep.timestamp],
+            anchor_hist=rep.hist,
+            description="高清重点单帧（保留文字与微细节）",
+            trigger_reason=reason,
+        )
+        seen_pool.append((item, rep, cur_shot_id))
+        unique_candidates.append((weight, item, rep))
+
+    # 补充 1：高能字幕 / 提问命中锚点帧
+    if len(unique_candidates) < kf_budget and preset.subtitle_guided and cues:
+        ordered_cues = sorted(cues, key=lambda c: (len(c.query_hits), len(c.matched_keywords)), reverse=True)
+        for c in ordered_cues:
+            if len(unique_candidates) >= kf_budget or not c.is_highlight:
+                break
+            mid_t = 0.5 * (c.start + c.end)
+            if any(it.start_time - 1.2 <= mid_t <= it.end_time + 1.2 for it in ([x[1] for x in unique_candidates] + planned_grids)):
+                continue
+            win = [m for m in metrics if c.start <= m.timestamp <= c.end]
+            if not win:
+                continue
+            rep = pick_sharpest_metric(win)
+            if preset.global_dedup and any(
+                hist_distance(rep.hist, pm.hist) < preset.dedup_threshold and local_visual_diff(rep, pm) < 0.045
+                for _, pm, _ in seen_pool
+            ):
+                continue
+            if c.query_hits:
+                reason = f"提问关键词触发（{'/'.join(c.query_hits[:2])}）"
+                w_sc = 4.0
+            else:
+                reason = f"字幕关键词触发（{'/'.join(c.matched_keywords[:2])}）"
+                w_sc = 2.0
+            item = DigestItem(
+                kind="keyframe",
+                start_time=rep.timestamp,
+                end_time=rep.timestamp,
+                frame_indices=[rep.frame_idx],
+                timestamps=[rep.timestamp],
+                anchor_hist=rep.hist,
+                description="字幕锚点高清帧",
+                trigger_reason=reason,
+            )
+            seen_pool.append((item, rep, -1))
+            unique_candidates.append((w_sc, item, rep))
+
+    # 补充 2：长空窗补帧（优先：次级动作波峰 -> 音频突变波峰 -> 局部细节变化最显著帧）
+    selected_metric_refs: List[FrameMetric] = [x[2] for x in unique_candidates]
+    for g in planned_grids:
+        for fi in (g.frame_indices[0], g.frame_indices[-1]):
+            m_hit = next((m for m in metrics if m.frame_idx == fi), None)
+            if m_hit is not None:
+                selected_metric_refs.append(m_hit)
+
+    t_start_all, t_end_all = metrics[0].timestamp, metrics[-1].timestamp
+    tried_gaps: List[Tuple[float, float]] = []
+    while len(unique_candidates) < kf_budget:
+        occupied = sorted(
+            [(it.start_time, it.end_time) for it in ([x[1] for x in unique_candidates] + planned_grids + revisit_items)],
+            key=lambda p: p[0],
+        )
+        gaps: List[Tuple[float, float, float]] = []
+        cursor = t_start_all
+        for os_t, oe_t in occupied:
+            if os_t - cursor >= preset.min_gap_to_fill:
+                gaps.append((os_t - cursor, cursor, os_t))
+            cursor = max(cursor, oe_t)
+        if t_end_all - cursor >= preset.min_gap_to_fill:
+            gaps.append((t_end_all - cursor, cursor, t_end_all))
+
+        gaps = [g for g in gaps if not any(abs(g[1] - tg[0]) < 0.2 and abs(g[2] - tg[1]) < 0.2 for tg in tried_gaps)]
+        if not gaps:
+            break
+
+        gaps.sort(key=lambda g: g[0], reverse=True)
+        _, gs, ge = gaps[0]
+        tried_gaps.append((gs, ge))
+
+        span = ge - gs
+        left_pad = min(0.20, span * 0.10) if gs <= t_start_all + 0.05 else min(0.95, span * 0.28)
+        right_pad = min(0.20, span * 0.10) if ge >= t_end_all - 0.05 else min(0.95, span * 0.28)
+        pool = [m for m in metrics if (gs + left_pad <= m.timestamp <= ge - right_pad) and not m.is_blur]
+        if not pool:
+            continue
+
+        peak_m = max(pool, key=lambda m: m.local_motion)
+        a_peaks = audio_peaks_in(audio, gs + left_pad, ge - right_pad, pad=0.0) if preset.audio_guided else []
+        if peak_m.local_motion >= preset.abs_motion_floor:
+            near_pk = [m for m in pool if abs(m.timestamp - peak_m.timestamp) <= 0.25] or [peak_m]
+            cand_m = pick_sharpest_metric(near_pk)
+            gap_reason = "长空窗次级动作波峰补帧"
+        elif a_peaks:
+            best_ap = max(a_peaks, key=lambda p: p.onset)
+            near_win = [m for m in pool if abs(m.timestamp - best_ap.timestamp) <= 0.35] or pool
+            cand_m = pick_sharpest_metric(near_win)
+            gap_reason = f"长空窗音频高能补帧（{best_ap.label}）"
+        else:
+            mid_pool = [m for m in pool if gs + (ge - gs) * 0.25 <= m.timestamp <= ge - (ge - gs) * 0.25] or pool
+            if len(mid_pool) > 24:
+                step_idxs = np.linspace(0, len(mid_pool) - 1, 24, dtype=int)
+                mid_pool = [mid_pool[int(si)] for si in step_idxs]
+            cand_m = max(mid_pool, key=lambda m: min((local_visual_diff(m, rm) for rm in selected_metric_refs), default=0.0))
+            gap_reason = "长空窗细节演变补帧"
+
+        min_ldiff = min((local_visual_diff(cand_m, rm) for rm in selected_metric_refs), default=1.0)
+        if min_ldiff < 0.045 and cand_m.local_motion < preset.abs_motion_floor * 1.4:
+            continue
+
+        item = DigestItem(
+            kind="keyframe",
+            start_time=cand_m.timestamp,
+            end_time=cand_m.timestamp,
+            frame_indices=[cand_m.frame_idx],
+            timestamps=[cand_m.timestamp],
+            anchor_hist=cand_m.hist,
+            description="高清重点单帧（补齐空窗细节）",
+            trigger_reason=gap_reason,
+        )
+        unique_candidates.append((1.2, item, cand_m))
+        selected_metric_refs.append(cand_m)
+
+    # AKS 风格“权重 × 时间覆盖度”贪心选帧：多镜头快剪下既保留高权重重点帧，又均匀铺满时间轴
+    if len(unique_candidates) <= kf_budget:
+        selected_kfs = [x[1] for x in unique_candidates]
+    else:
+        anchors: List[Tuple[float, float]] = [(g.start_time, g.end_time) for g in planned_grids]
+        total_span = max(1.0, t_end_all - t_start_all)
+        ideal_gap = max(2.0, total_span / max(2, max_images))
+        remaining = list(unique_candidates)
+        selected_kfs = []
+        while len(selected_kfs) < kf_budget and remaining:
+            best_idx = 0
+            best_score = -1e9
+            for ci, (w_val, it_c, _) in enumerate(remaining):
+                tc = it_c.start_time
+                if anchors:
+                    min_d = min(
+                        0.0 if (a_s <= tc <= a_e) else min(abs(tc - a_s), abs(tc - a_e))
+                        for a_s, a_e in anchors
+                    )
+                    cov_factor = 0.30 + 0.70 * min(1.0, min_d / ideal_gap)
+                    if min_d < 1.1:
+                        cov_factor *= 0.45
+                else:
+                    cov_factor = 1.0
+                eff = w_val * cov_factor
+                if eff > best_score:
+                    best_score = eff
+                    best_idx = ci
+            _, picked_it, _ = remaining.pop(best_idx)
+            selected_kfs.append(picked_it)
+            anchors.append((picked_it.start_time, picked_it.end_time))
+
+    all_items = planned_grids + selected_kfs + revisit_items
+    all_items.sort(key=lambda it: it.start_time)
+    return all_items
+
+
+# ============================================================================
+# 第四阶段：高清渲染 + 多区间放大镜精读 (--zoom)
+# ============================================================================
+
+def draw_badge_on_bgr(
+    bgr: np.ndarray,
+    label: str,
+    roi_norm: Optional[Tuple[float, float, float, float]] = None,
+) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    out = bgr.copy()
+    if roi_norm is not None:
+        rx, ry, rw, rh = roi_norm
+        pad = 0.012
+        cv2.rectangle(
+            out,
+            (max(0, int((rx - pad) * w)), max(0, int((ry - pad) * h))),
+            (min(w - 1, int((rx + rw + pad) * w)), min(h - 1, int((ry + rh + pad) * h))),
+            (35, 55, 255),
+            max(2, int(round(min(w, h) * 0.006))),
+        )
+
+    pil_img = Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img, "RGBA")
+    font_size = max(15, min(32, int(round(min(w, h) * 0.052))))
+    font = load_cjk_font(font_size)
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    px, py = int(font_size * 0.42), int(font_size * 0.25)
+    margin = max(6, int(min(w, h) * 0.02))
+
+    draw.rounded_rectangle(
+        (margin, margin, margin + tw + px * 2, margin + th + py * 2),
+        radius=6, fill=(0, 0, 0, 200), outline=(255, 215, 0, 235), width=2,
+    )
+    draw.text((margin + px, margin + py - bbox[1]), label, font=font, fill=(255, 255, 255, 255))
+    return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+
+def render_digest_images(
+    video_path: Path,
+    items: List[DigestItem],
+    images_dir: Path,
+    max_single_edge: int = 1280,
+    max_grid_edge: int = 1600,
+    highlight_roi: bool = True,
+    dedup_ref_max_dist: float = 0.22,
+    prefetched_frames: Optional[Dict[int, np.ndarray]] = None,
+) -> List[DigestItem]:
+    images_dir.mkdir(parents=True, exist_ok=True)
+    renderable = [it for it in items if it.kind in ("keyframe", "grid")]
+    needed_all = [fi for it in renderable for fi in it.frame_indices]
+    if prefetched_frames is not None:
+        missing = [fi for fi in needed_all if fi not in prefetched_frames]
+        frame_map = dict(prefetched_frames)
+        if missing:
+            frame_map.update(extract_exact_frames(video_path, missing))
+    else:
+        frame_map = extract_exact_frames(video_path, needed_all)
+
+    rendered_kfs: List[Tuple[str, np.ndarray]] = []
+    seq_no = 1
+    out_items: List[DigestItem] = []
+
+    for it in items:
+        if it.kind == "revisit":
+            if rendered_kfs and it.anchor_hist is not None:
+                best_fn, best_h = min(rendered_kfs, key=lambda p: hist_distance(it.anchor_hist, p[1]))
+                if hist_distance(it.anchor_hist, best_h) <= dedup_ref_max_dist:
+                    it.revisit_ref = best_fn
+            out_items.append(it)
+            continue
+
+        frames = [frame_map[fi] for fi in it.frame_indices if fi in frame_map]
+        if not frames:
+            continue
+
+        if it.kind == "keyframe":
+            raw = frames[0]
+            h, w = raw.shape[:2]
+            if max(h, w) > max_single_edge:
+                scale = max_single_edge / max(h, w)
+                raw = cv2.resize(raw, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+            fname = f"{seq_no:02d}_keyframe_{safe_ts_slug(it.start_time)}.jpg"
+            imwrite_unicode(images_dir / fname, draw_badge_on_bgr(raw, f"重点帧 | {format_timestamp(it.start_time)}"), quality=92)
+            it.image_filename = fname
+            if it.anchor_hist is not None:
+                rendered_kfs.append((fname, it.anchor_hist))
+            out_items.append(it)
+            seq_no += 1
+
+        elif it.kind == "grid":
+            count = len(frames)
+            rows = it.grid_rows or 2
+            cols = it.grid_cols or int(math.ceil(count / rows))
+            h0, w0 = frames[0].shape[:2]
+            gap, header_h = 6, 46
+            scale = min(
+                1.0,
+                (max_grid_edge - (cols + 1) * gap) / max(1, cols * w0),
+                (max_grid_edge - header_h - (rows + 1) * gap) / max(1, rows * h0),
+            )
+            cell_w, cell_h = max(180, int(round(w0 * scale))), max(140, int(round(h0 * scale)))
+            canvas_w = cols * cell_w + (cols + 1) * gap
+            canvas_h = header_h + rows * cell_h + (rows + 1) * gap
+            canvas = np.full((canvas_h, canvas_w, 3), 22, dtype=np.uint8)
+
+            pil_hdr = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+            draw_hdr = ImageDraw.Draw(pil_hdr)
+            hdr_font = load_cjk_font(max(16, min(22, int(canvas_w * 0.017))))
+            title = (
+                f"时序动作拼图 ({rows}×{cols}，按 #1→#{count} 从左到右、从上到下阅读) | "
+                f"{format_timestamp(it.start_time)} ~ {format_timestamp(it.end_time)}"
+            )
+            draw_hdr.text((12, 11), title, font=hdr_font, fill=(255, 225, 100))
+            canvas = cv2.cvtColor(np.array(pil_hdr), cv2.COLOR_RGB2BGR)
+
+            for k, frm in enumerate(frames):
+                r, c = divmod(k, cols)
+                if r >= rows:
+                    break
+                resized = cv2.resize(frm, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+                roi = it.roi_boxes[k] if (highlight_roi and it.roi_boxes and k < len(it.roi_boxes)) else None
+                cell_img = draw_badge_on_bgr(resized, f"#{k + 1}  {format_timestamp(it.timestamps[k])}", roi_norm=roi)
+                y1, x1 = header_h + gap + r * (cell_h + gap), gap + c * (cell_w + gap)
+                canvas[y1:y1 + cell_h, x1:x1 + cell_w] = cell_img
+
+            fname = f"{seq_no:02d}_grid{rows}x{cols}_{safe_ts_slug(it.start_time)}-{safe_ts_slug(it.end_time)}.jpg"
+            imwrite_unicode(images_dir / fname, canvas, quality=90)
+            it.image_filename = fname
+            out_items.append(it)
+            seq_no += 1
+
+    return out_items
+
+
+def render_contact_sheet(
+    video_path: Path,
+    entries: Sequence[Tuple[int, str]],
+    out_path: Path,
+    header_title: str,
+    is_vertical: bool = False,
+    max_canvas_edge: int = 1920,
+    prefetched_frames: Optional[Dict[int, np.ndarray]] = None,
+) -> Optional[Path]:
+    """将若干 (frame_idx, badge_label) 渲染为高信息密度总览接触表 (Contact Sheet)。"""
+    if not entries:
+        return None
+    needed = [fi for fi, _ in entries]
+    if prefetched_frames is not None:
+        missing = [fi for fi in needed if fi not in prefetched_frames]
+        fmap = dict(prefetched_frames)
+        if missing:
+            fmap.update(extract_exact_frames(video_path, missing))
+    else:
+        fmap = extract_exact_frames(video_path, needed)
+    valid = [(fmap[fi], lbl) for fi, lbl in entries if fi in fmap]
+    if not valid:
+        return None
+
+    count = len(valid)
+    if is_vertical:
+        cols = min(count, 6 if count > 12 else (5 if count > 8 else 4))
+    else:
+        cols = min(count, 5 if count > 16 else (4 if count > 6 else 3))
+    rows = max(1, int(math.ceil(count / max(1, cols))))
+
+    h0, w0 = valid[0][0].shape[:2]
+    gap, header_h = 6, 48
+    scale = min(
+        1.0,
+        (max_canvas_edge - (cols + 1) * gap) / max(1, cols * w0),
+        (max_canvas_edge - header_h - (rows + 1) * gap) / max(1, rows * h0),
+    )
+    cell_w = max(140, int(round(w0 * scale)))
+    cell_h = max(100, int(round(h0 * scale)))
+    canvas_w = cols * cell_w + (cols + 1) * gap
+    canvas_h = header_h + rows * cell_h + (rows + 1) * gap
+    canvas = np.full((canvas_h, canvas_w, 3), 20, dtype=np.uint8)
+
+    pil_hdr = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+    draw_hdr = ImageDraw.Draw(pil_hdr)
+    hdr_font = load_cjk_font(max(16, min(22, int(canvas_w * 0.015))))
+    draw_hdr.text((12, 12), header_title, font=hdr_font, fill=(130, 225, 255))
+    canvas = cv2.cvtColor(np.array(pil_hdr), cv2.COLOR_RGB2BGR)
+
+    for k, (frm, lbl) in enumerate(valid):
+        r, c = divmod(k, cols)
+        if r >= rows:
+            break
+        resized = cv2.resize(frm, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+        cell_img = draw_badge_on_bgr(resized, lbl)
+        y1 = header_h + gap + r * (cell_h + gap)
+        x1 = gap + c * (cell_w + gap)
+        canvas[y1:y1 + cell_h, x1:x1 + cell_w] = cell_img
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if imwrite_unicode(out_path, canvas, quality=88):
+        return out_path
+    return None
+
+
+def build_shot_overview_sheet(
+    video_path: Path,
+    metrics: Sequence[FrameMetric],
+    video_info: dict,
+    preset: PresetConfig,
+    images_dir: Path,
+) -> Optional[str]:
+    """
+    为高密度快剪（>=14 处转场）或较长视频（>=120s）生成 1 张分镜总览接触表 (00_contact_sheet.jpg)，
+    仅多占 1 张图上下文即可让 AI 看清全片 12~20 个独立镜头全貌。
+    """
+    if not metrics:
+        return None
+    total_cuts = int(video_info.get("hard_cuts_count", 0)) + int(video_info.get("soft_cuts_count", 0))
+    eff_span = float(video_info.get("effective_span") or (metrics[-1].timestamp - metrics[0].timestamp))
+    if total_cuts < 14 and eff_span < 120.0:
+        return None
+
+    # 切分独立镜头并取每镜头最清晰代表帧
+    shots: List[List[FrameMetric]] = []
+    cur: List[FrameMetric] = []
+    for m in metrics:
+        if cur and (m.hist_diff >= preset.scene_cut_threshold or m.is_soft_cut):
+            shots.append(cur)
+            cur = [m]
+        else:
+            cur.append(m)
+    if cur:
+        shots.append(cur)
+
+    target_n = 20 if (total_cuts >= 20 or eff_span >= 300.0) else 16
+    reps: List[FrameMetric] = []
+    if len(shots) >= 8:
+        idxs = sorted({int(x) for x in np.linspace(0, len(shots) - 1, min(target_n, len(shots)), dtype=int)})
+        reps = [pick_sharpest_metric(shots[i]) for i in idxs]
+    else:
+        sharp_pool = [m for m in metrics if not m.is_blur] or list(metrics)
+        bins = np.array_split(np.arange(len(sharp_pool)), min(target_n, len(sharp_pool)))
+        reps = [pick_sharpest_metric([sharp_pool[int(i)] for i in b]) for b in bins if len(b) > 0]
+
+    if len(reps) < 6:
+        return None
+    entries = [(m.frame_idx, f"S{i + 1} {format_timestamp(m.timestamp, include_ms=False)}") for i, m in enumerate(reps)]
+    fname = "00_contact_sheet.jpg"
+    header = (
+        f"全片分镜总览表（共 {len(entries)} 格，覆盖 {total_cuts} 处转场 | "
+        f"{format_timestamp(metrics[0].timestamp, False)} ~ {format_timestamp(metrics[-1].timestamp, False)}）"
+    )
+    saved = render_contact_sheet(
+        video_path, entries, images_dir / fname, header_title=header, is_vertical=bool(video_info.get("is_vertical"))
+    )
+    return fname if saved is not None else None
+
+
+def segment_video_chapters(
+    metrics: Sequence[FrameMetric],
+    cues: Sequence[SubtitleCue],
+    audio: AudioAnalysis,
+    preset: PresetConfig,
+    target_chapters: Optional[int] = None,
+) -> List[ChapterInfo]:
+    """
+    结合视觉转场（硬切/软转场）+ 音频 VAD 静音停顿 + 字幕句间停顿，
+    将中长视频平滑切分为若干语义完整的自然章节（4 ~ 24 章）。
+    """
+    if not metrics:
+        return []
+    t_start = float(metrics[0].timestamp)
+    t_end = float(metrics[-1].timestamp)
+    span = max(0.1, t_end - t_start)
+    n_chap = target_chapters if (target_chapters is not None and target_chapters >= 1) else compute_dynamic_chapter_count(span)
+    if span < 8.0 or len(metrics) < 4:
+        n_chap = 1
+    else:
+        n_chap = max(2, min(n_chap, max(2, len(metrics) // 3)))
+
+    # 收集候选边界 (timestamp, score)
+    cand_bounds: List[Tuple[float, float]] = []
+    for m in metrics[1:]:
+        if m.hist_diff >= preset.scene_cut_threshold and not m.is_soft_cut:
+            cand_bounds.append((m.timestamp, 3.0 + min(1.5, m.hist_diff)))
+        elif m.is_soft_cut:
+            cand_bounds.append((m.timestamp, 2.6))
+    for gs, ge in (audio.silence_gaps or ()):
+        mid_g = 0.5 * (gs + ge)
+        if t_start < mid_g < t_end:
+            cand_bounds.append((mid_g, 1.6 + min(1.4, (ge - gs) * 0.5)))
+    for ci in range(len(cues) - 1):
+        gap = cues[ci + 1].start - cues[ci].end
+        if gap >= 0.6:
+            mid_c = 0.5 * (cues[ci].end + cues[ci + 1].start)
+            if t_start < mid_c < t_end:
+                cand_bounds.append((mid_c, 1.4 + min(1.2, gap * 0.4)))
+
+    step_t = span / float(n_chap)
+    cuts: List[float] = [t_start]
+    for k in range(1, n_chap):
+        ideal = t_start + k * step_t
+        lo = max(cuts[-1] + step_t * 0.35, ideal - step_t * 0.32)
+        hi = min(t_end - step_t * 0.35, ideal + step_t * 0.32)
+        best_t = ideal
+        best_sc = 0.0
+        for bt, bsc in cand_bounds:
+            if lo <= bt <= hi:
+                dist_pen = 1.0 - 0.55 * (abs(bt - ideal) / max(1e-6, step_t * 0.35))
+                sc = bsc * dist_pen
+                if sc > best_sc:
+                    best_sc, best_t = sc, bt
+        if best_t > cuts[-1] + 0.5 and best_t < t_end - 0.5:
+            cuts.append(round(best_t, 2))
+    cuts.append(t_end)
+
+    chapters: List[ChapterInfo] = []
+    for cid in range(len(cuts) - 1):
+        cs, ce = cuts[cid], cuts[cid + 1]
+        win_m = [m for m in metrics if cs <= m.timestamp <= ce]
+        if not win_m:
+            win_m = [min(metrics, key=lambda m: abs(m.timestamp - 0.5 * (cs + ce)))]
+        rep = pick_sharpest_metric(win_m)
+        ch_cuts = sum(1 for m in win_m if (m.hist_diff >= preset.scene_cut_threshold or m.is_soft_cut))
+        ch_peaks = len(audio_peaks_in(audio, cs, ce, pad=0.0))
+        ov = [c for c in cues if min(c.end, ce) - max(c.start, cs) >= 0.15]
+        kws = sorted({kw for c in ov for kw in c.matched_keywords})[:4]
+        qhits = sorted({qh for c in ov for qh in c.query_hits})[:4]
+        # 优先拼入命中提问/关键词的句子，再补首尾代表句
+        prioritized = [c for c in ov if c.query_hits or c.matched_keywords]
+        snippet_pool = (prioritized[:2] + [c for c in ov if c not in prioritized][:2]) if ov else []
+        snippet_pool.sort(key=lambda c: c.start)
+        raw_sum = " / ".join(c.text for c in snippet_pool)
+        if len(raw_sum) > 150:
+            raw_sum = raw_sum[:147].rstrip() + "..."
+        chapters.append(
+            ChapterInfo(
+                chapter_id=cid + 1,
+                start_sec=round(cs, 2),
+                end_sec=round(ce, 2),
+                rep_frame_idx=rep.frame_idx,
+                rep_timestamp=round(rep.timestamp, 2),
+                cuts_count=ch_cuts,
+                audio_peaks_count=ch_peaks,
+                subtitle_count=len(ov),
+                summary_text=raw_sum,
+                keywords=kws,
+                query_hits=qhits,
+            )
+        )
+    return chapters
+
+
+def build_index_overview_markdown(
+    video_path: Path,
+    video_info: dict,
+    preset: PresetConfig,
+    chapters: Sequence[ChapterInfo],
+    sheet_files: Sequence[str],
+    cues: Sequence[SubtitleCue],
+    subtitle_source: str,
+    ocr_ref_cues: Sequence[SubtitleCue],
+    audio: AudioAnalysis,
+    query: str = "",
+    asr_hint: str = "",
+) -> str:
+    """生成长视频分层索引模式 (--mode index) 的总览导读文档（含下钻命令）。"""
+    dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
+    orient = "竖屏" if video_info.get("is_vertical") else "横屏"
+    lines = [
+        f"# 长视频分层章节总览：`{video_path.name}`",
+        "",
+        "当前输出为 **第一层总览索引 (`--mode index`)**。请先浏览 **章节总览接触表** 与 **完整字幕/章节目录** 定位目标段落，再按需用 `--range START END --mode digest` 下钻精读局部片段，必要时用 `--zoom START END` 逐帧放大。",
+        "",
+        "## 一、元信息与扫描策略",
+        f"- 原视频：`{dur}` | `{video_info.get('width')}x{video_info.get('height')}`（{orient}）| 预设：`{preset.name}` | 有效扫描：`{video_info.get('effective_sample_fps', preset.sample_fps)} FPS`"
+        + ("（流式低内存" + (" + 跳跃Seek" if video_info.get("jump_seek_used") else "") + "）" if video_info.get("streaming_scan") else ""),
+        f"- 结构统计：硬切 **{video_info.get('hard_cuts_count', 0)}** 处 / 渐变软转场 **{video_info.get('soft_cuts_count', 0)}** 处 | 自动划分为 **{len(chapters)} 个章节**",
+        f"- 总览图片：共 **{len(sheet_files)} 张** 章节接触表：" + "、".join(f"`{fn}`" for fn in sheet_files),
+    ]
+    if audio.has_audio:
+        lines.append(
+            f"- 音轨分析（`{audio.backend}`）：有效发声占比 `{audio.active_ratio:.0%}` | 高能波峰 **{len(audio.peaks)}** 个 | 静音停顿 **{len(audio.silence_gaps)}** 处"
+        )
+    if query:
+        lines.append(f"- **定向关注问题 (`--query`)**：`{query}`（下表带 🎯 为命中章节）")
+
+    lines.extend([
+        "",
+        "## 二、章节目录（按需下钻）",
+        "| 章节 | 时间范围 | 图表格位 | 切镜/音峰 | 字幕摘录 / 关键词 | 下钻精读命令 |",
+        "| :---: | :---: | :---: | :---: | :--- | :--- |",
+    ])
+    for ch in chapters:
+        mark = " 🎯" if ch.query_hits else (" ★" if ch.keywords else "")
+        ts_span = f"`{format_timestamp(ch.start_sec, False)} ~ {format_timestamp(ch.end_sec, False)}`"
+        loc = f"`{ch.sheet_filename}` #{ch.cell_index}" if ch.sheet_filename else "-"
+        stat = f"{ch.cuts_count} / {ch.audio_peaks_count}"
+        sum_txt = (ch.summary_text or "_（无字幕）_").replace("|", "\\|")
+        if ch.query_hits:
+            sum_txt = f"**[命中: {'/'.join(ch.query_hits)}]** " + sum_txt
+        elif ch.keywords:
+            sum_txt = f"_({'/'.join(ch.keywords)})_ " + sum_txt
+        cmd = f"`--range {format_timestamp(ch.start_sec, False)} {format_timestamp(ch.end_sec, False)} --mode digest`"
+        lines.append(f"| **Ch{ch.chapter_id}**{mark} | {ts_span} | {loc} | {stat} | {sum_txt} | {cmd} |")
+
+    lines.extend(["", f"## 三、完整字幕骨架（来源：{subtitle_source}）"])
+    if cues:
+        lines.append("```text")
+        for c in cues:
+            mark = " 🎯" if c.query_hits else (" ★" if c.is_highlight else "")
+            lines.append(f"[{format_timestamp(c.start, False)} - {format_timestamp(c.end, False)}] {c.text}{mark}")
+        lines.append("```")
+    else:
+        lines.append(f"_（{subtitle_source}）_" + (f"  \n> 提示：{asr_hint}" if asr_hint else ""))
+
+    if ocr_ref_cues:
+        lines.extend([
+            "",
+            "### 画面硬字幕 / 专有名词参考（可用于纠正 ASR 同音错字）",
+            "```text",
+        ])
+        for c in ocr_ref_cues[:40]:
+            lines.append(f"[{format_timestamp(c.start, False)}] {c.text}")
+        lines.append("```")
+
+    lines.extend([
+        "",
+        "## 四、三层阅读建议",
+        "1. 若只需整体摘要或回答宏观问题，直接基于上方章节表、接触表与完整字幕作答即可。",
+        "2. 若需细看某章节的动作过程、特写文字或界面变化，运行对应 `--range START END --mode digest`。",
+        "3. 若仍需看清局部 1~3 秒微动作，再对该区间运行 `--zoom START END`。",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def export_zoom_clip(
+    video_path: Path,
+    output_dir: Path,
+    start_sec: float,
+    end_sec: float,
+    num_frames: int = 8,
+    save_raw_frames: bool = False,
+) -> dict:
+    if start_sec > end_sec:
+        start_sec, end_sec = end_sec, start_sec
+    num_frames = max(1, min(36, int(num_frames)))
+
+    meta = probe_video_meta(video_path)
+    fps = meta["native_fps"]
+    has_known_total = meta["total_frames"] > 0 and meta["duration"] > 0
+    if has_known_total:
+        s_t = max(0.0, min(start_sec, max(0.0, meta["duration"] - 0.05)))
+        e_t = max(s_t + 0.05, min(end_sec, meta["duration"]))
+        s_idx = min(meta["total_frames"] - 1, max(0, int(round(s_t * fps))))
+        e_idx = min(meta["total_frames"] - 1, max(s_idx, int(round(e_t * fps))))
+    else:
+        s_t = max(0.0, start_sec)
+        e_t = max(s_t + 0.1, end_sec)
+        s_idx = int(round(s_t * fps))
+        e_idx = max(s_idx, int(round(e_t * fps)))
+
+    zoom_dir = output_dir / f"zoom_{safe_ts_slug(s_t)}-{safe_ts_slug(e_t)}"
+    zoom_dir.mkdir(parents=True, exist_ok=True)
+
+    all_range = list(range(s_idx, e_idx + 1))
+    # 长 zoom 区间先均匀限流避免一次把几百帧塞满内存
+    max_probe = max(60, num_frames * 6)
+    if len(all_range) > max_probe:
+        all_range = sorted({int(x) for x in np.linspace(s_idx, e_idx, max_probe, dtype=int)})
+    frame_map = extract_exact_frames(video_path, all_range)
+    if not frame_map and s_idx > 0:
+        # 尾部总帧数元数据略偏大时，回退 1 秒补抓最后一帧
+        fallback_s = max(0, s_idx - int(round(fps)))
+        frame_map = extract_exact_frames(video_path, list(range(fallback_s, s_idx + 1)))
+        if frame_map:
+            last_fi = max(frame_map.keys())
+            all_range = [last_fi]
+    if not frame_map:
+        raise RuntimeError(f"无法在区间 [{s_t:.2f}s, {e_t:.2f}s] 内解码出任何帧: {video_path}")
+
+    valid_range = [fi for fi in all_range if fi in frame_map]
+    bins = np.array_split(valid_range, min(num_frames, max(1, len(valid_range))))
+    chosen_idx: List[int] = []
+    for b in bins:
+        cands = [int(x) for x in b if int(x) in frame_map]
+        if not cands:
+            continue
+        best_i = max(
+            cands,
+            key=lambda fi: float(cv2.Laplacian(cv2.cvtColor(frame_map[fi], cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()),
+        )
+        chosen_idx.append(best_i)
+
+    saved_paths: List[str] = []
+    if save_raw_frames:
+        for k, fi in enumerate(chosen_idx, start=1):
+            ts = fi / fps
+            fn = f"zoom_{k:02d}_{safe_ts_slug(ts)}.jpg"
+            imwrite_unicode(zoom_dir / fn, draw_badge_on_bgr(frame_map[fi], f"放大 #{k} | {format_timestamp(ts)}"), quality=95)
+            saved_paths.append(str(zoom_dir / fn))
+
+    sample_h, sample_w = frame_map[chosen_idx[0]].shape[:2]
+    w_eff = meta["width"] or sample_w
+    h_eff = meta["height"] or sample_h
+    if len(chosen_idx) == 1:
+        item = DigestItem(
+            kind="keyframe",
+            start_time=chosen_idx[0] / fps,
+            end_time=chosen_idx[0] / fps,
+            frame_indices=chosen_idx,
+            timestamps=[chosen_idx[0] / fps],
+            description="局部放大高清单帧",
+        )
+    else:
+        rows, cols = choose_optimal_grid_layout(w_eff, h_eff, len(chosen_idx), grid_spec="auto")
+        item = DigestItem(
+            kind="grid",
+            start_time=chosen_idx[0] / fps,
+            end_time=chosen_idx[-1] / fps,
+            frame_indices=chosen_idx,
+            timestamps=[fi / fps for fi in chosen_idx],
+            grid_rows=rows,
+            grid_cols=cols,
+            description="局部放大高清拼图",
+        )
+    rendered = render_digest_images(
+        video_path, [item], zoom_dir, max_grid_edge=2048, highlight_roi=False, prefetched_frames=frame_map
+    )
+    for r in rendered:
+        if r.image_filename:
+            saved_paths.append(str(zoom_dir / r.image_filename))
+
+    res = {
+        "video": str(video_path),
+        "zoom_dir": str(zoom_dir),
+        "range_sec": [round(s_t, 3), round(e_t, 3)],
+        "frames_count": len(chosen_idx),
+        "files": saved_paths,
+    }
+    (zoom_dir / "zoom_manifest.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    return res
+
+
+# ============================================================================
+# 第五阶段：声画诊断曲线图 & AI 导读包导出
+# ============================================================================
+
+def save_diagnostic_plot(
+    metrics: Sequence[FrameMetric],
+    items: Sequence[DigestItem],
+    cues: Sequence[SubtitleCue],
+    audio: AudioAnalysis,
+    preset: PresetConfig,
+    out_png: Path,
+    chapters: Optional[Sequence[ChapterInfo]] = None,
+) -> None:
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
+        plt.rcParams["axes.unicode_minus"] = False
+
+        if len(metrics) > 2400:
+            p_idxs = np.linspace(0, len(metrics) - 1, 2400, dtype=int)
+            xs = [metrics[int(i)].timestamp for i in p_idxs]
+            ys = [metrics[int(i)].local_motion for i in p_idxs]
+        else:
+            xs = [m.timestamp for m in metrics]
+            ys = [m.local_motion for m in metrics]
+        cuts = [m.timestamp for m in metrics if m.hist_diff >= preset.scene_cut_threshold and not m.is_soft_cut]
+        soft_cuts = [m.timestamp for m in metrics if m.is_soft_cut]
+
+        fig, ax = plt.subplots(figsize=(10.5, 3.8), dpi=140)
+        ax.plot(xs, ys, color="#2563eb", linewidth=1.6, label="三帧差分局部运动")
+        ax.fill_between(xs, ys, color="#93c5fd", alpha=0.22)
+        ax.axhline(preset.abs_motion_floor, color="#94a3b8", linestyle=":", linewidth=1.0, label="运动门槛")
+
+        ax2 = None
+        if audio.has_audio and audio.times:
+            ax2 = ax.twinx()
+            ax2.plot(audio.times, audio.rms_norm, color="#9333ea", alpha=0.42, linewidth=1.1, label="音频 RMS 能量")
+            ax2.set_ylabel("归一化音量", color="#7e22ce", fontsize=9)
+            ax2.set_ylim(0, 1.55)
+            ax2.tick_params(axis="y", labelcolor="#7e22ce", labelsize=8)
+            for pi, pk in enumerate(audio.peaks):
+                ax2.plot(pk.timestamp, pk.rms, "o", color="#a855f7", markersize=4.5,
+                         label="音频突增波峰" if pi == 0 else None)
+
+        cut_alpha = 0.16 if len(cuts) > 80 else 0.42
+        cut_lbl, soft_lbl, grid_lbl, kf_lbl, rev_lbl, kw_lbl, ch_lbl = False, False, False, False, False, False, False
+        for ct in cuts[:400]:
+            ax.axvline(ct, color="#dc2626", alpha=cut_alpha, linewidth=0.9, label="硬切转场" if not cut_lbl else None)
+            cut_lbl = True
+        for st in soft_cuts[:200]:
+            ax.axvline(st, color="#ec4899", alpha=0.50, linestyle="-.", linewidth=1.0, label="渐变软转场" if not soft_lbl else None)
+            soft_lbl = True
+        if chapters:
+            for ch in chapters[1:]:
+                ax.axvline(ch.start_sec, color="#0d9488", alpha=0.72, linestyle="--", linewidth=1.2, label="章节边界" if not ch_lbl else None)
+                ch_lbl = True
+        for it in items:
+            if it.kind == "grid":
+                ax.axvspan(it.start_time, it.end_time, color="#f97316", alpha=0.26, label="动作拼图区间" if not grid_lbl else None)
+                grid_lbl = True
+            elif it.kind == "keyframe":
+                ax.axvline(it.start_time, color="#16a34a", linestyle="--", linewidth=1.5, label="高清重点单帧" if not kf_lbl else None)
+                kf_lbl = True
+            elif it.kind == "revisit":
+                ax.axvspan(it.start_time, it.end_time, color="#64748b", alpha=0.14, label="全局去重回切" if not rev_lbl else None)
+                rev_lbl = True
+        for c in cues:
+            if c.is_highlight:
+                ax.plot(0.5 * (c.start + c.end), preset.abs_motion_floor * 0.25, "^", color="#eab308", markersize=6,
+                        label="字幕/提问锚点" if not kw_lbl else None)
+                kw_lbl = True
+
+        ax.set_xlabel("时间 (秒)")
+        ax.set_ylabel("局部运动强度")
+        ax.set_title(f"声画动态变化率与自适应抽帧分布（预设：{preset.name}）")
+        ax.grid(True, alpha=0.22)
+        h1, l1 = ax.get_legend_handles_labels()
+        if ax2 is not None:
+            h2, l2 = ax2.get_legend_handles_labels()
+            h1, l1 = h1 + h2, l1 + l2
+        ax.legend(h1, l1, loc="upper left", fontsize=7.5, ncol=3, framealpha=0.86)
+        fig.tight_layout()
+        fig.savefig(str(out_png))
+        plt.close(fig)
+    except Exception:
+        pass
+
+
+def export_subtitles_srt(cues: Sequence[SubtitleCue], srt_path: Path) -> None:
+    lines: List[str] = []
+    for idx, c in enumerate(cues, start=1):
+        lines.extend([str(idx), f"{format_srt_timestamp(c.start)} --> {format_srt_timestamp(c.end)}", c.text, ""])
+    srt_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def build_ai_prompt_markdown(
+    video_name: str,
+    video_info: dict,
+    preset: PresetConfig,
+    items: Sequence[DigestItem],
+    cues: Sequence[SubtitleCue],
+    subtitle_source: str,
+    top_title: str,
+    sub_band: Tuple[float, float],
+    audio: AudioAnalysis,
+    query: str = "",
+    asr_hint: str = "",
+    contact_sheet_name: str = "",
+    ocr_ref_cues: Sequence[SubtitleCue] = (),
+) -> str:
+    dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
+    orient = "竖屏" if video_info.get("is_vertical") else "横屏"
+    img_items = [it for it in items if it.kind in ("keyframe", "grid")]
+    revisit_cnt = sum(1 for it in items if it.kind == "revisit")
+    range_sec = video_info.get("range_sec")
+    scan_note = (
+        f" | 扫描 `{video_info.get('effective_sample_fps', preset.sample_fps)} FPS`"
+        + (" (流式低内存)" if video_info.get("streaming_scan") else "")
+    )
+
+    lines = [
+        f"# 视频智能浓缩导读包：`{video_name}`",
+        "",
+        "请结合下方 **按编号顺序上传的浓缩图片**、**音频能量事件** 与 **同步时间轴字幕**，完整还原并理解整段视频的内容、细节、反转与因果关系。",
+        "",
+        "## 一、元信息与阅读规则",
+        f"- 原视频：`{dur}` | `{video_info.get('width')}x{video_info.get('height')}`（{orient}）| 预设：`{preset.name}`{scan_note}"
+        + (
+            f" | 转场：{video_info.get('hard_cuts_count', 0)} 硬切"
+            + (f" / {video_info.get('soft_cuts_count', 0)} 渐变" if video_info.get("soft_cuts_count", 0) else "")
+        ),
+    ]
+    if range_sec:
+        lines.append(
+            f"- **局部精读区间 (`--range`)**：`{format_timestamp(range_sec[0], False)} ~ {format_timestamp(range_sec[1], False)}`（以下时间戳均为原视频绝对时间）"
+        )
+    lines.extend([
+        f"- 浓缩结果：共 **{len(img_items)} 张主图**"
+        + (f" + **1 张全片分镜总览表 (`{contact_sheet_name}`)**" if contact_sheet_name else "")
+        + f"（含 {sum(len(it.frame_indices) for it in img_items)} 个精选画面"
+        + (
+            f"，较原视频 {video_info.get('total_frames', 0)} 帧压缩 "
+            f"{max(0.0, (1.0 - sum(len(it.frame_indices) for it in img_items) / max(1, video_info.get('total_frames', 1))) * 100):.1f}%"
+            if video_info.get("total_frames", 0) > 0
+            else ""
+        )
+        + "）"
+        + (f"（另自动去重省略了 **{revisit_cnt}** 处重复切回镜头）" if revisit_cnt else ""),
+        "- **重点单帧 (`keyframe`)**：保留高分辨率，用于看清特写文字、物品细节与人物表情。",
+        "- **时序动作拼图 (`grid`)**：请严格按格内 `#1 → #2 → ...`（从左到右、从上到下）依时间顺序阅读；红框（如有）由三帧差分精准定位当前帧运动目标。",
+    ])
+    if video_info.get("outro_trimmed_at") is not None:
+        lines.append(f"- **已自动跳过平台片尾页**：`{format_timestamp(video_info['outro_trimmed_at'], False)} ~ {dur}`（加 `--keep-outro` 可保留）")
+    if top_title:
+        lines.append(f"- **画面常驻顶部标题**：`{top_title}`")
+    if audio.has_audio:
+        pk_str = "、".join([f"`{format_timestamp(p.timestamp, False)}`({p.label})" for p in audio.peaks[:5]]) or "整体平稳"
+        lines.append(f"- **音轨分析**（`{audio.backend}`）：有效发声占比 `{audio.active_ratio:.0%}` | 能量突增点：{pk_str}")
+        if audio.saved_wav:
+            lines.append(f"- **已导出轻量音轨**：`{audio.saved_wav}`（16kHz 单声道 WAV，如需听语气/人声可直接读取）")
+    if query:
+        lines.append(f"- **定向关注问题 (`--query`)**：`{query}`")
+
+    lines.extend(["", "## 二、图文同步时间轴清单"])
+    if contact_sheet_name:
+        lines.append(f"0. **`{contact_sheet_name}`** — 全片分镜总览接触表（先扫一眼掌握所有镜头切换脉络，再看下方高清单帧与拼图）")
+    img_no = 1
+    for it in items:
+        ov = cues_overlapping(cues, it.start_time, it.end_time, pad=0.25)
+        sub_inline = " / ".join([c.text for c in ov])
+        sub_note = f"  \n  > 同期字幕：“{sub_inline}”" if sub_inline else ""
+
+        if it.kind == "keyframe":
+            lines.append(f"{img_no}. **`{it.image_filename}`** — 重点高清单帧 | `{format_timestamp(it.start_time)}` | _{it.trigger_reason}_{sub_note}")
+            img_no += 1
+        elif it.kind == "grid":
+            lines.append(
+                f"{img_no}. **`{it.image_filename}`** — {it.description} | "
+                f"`{format_timestamp(it.start_time)} ~ {format_timestamp(it.end_time)}` | _{it.trigger_reason}_{sub_note}"
+            )
+            img_no += 1
+        elif it.kind == "revisit":
+            ref_txt = f"与 `{it.revisit_ref}` 相同/高度相似" if it.revisit_ref else "与前序镜头相似"
+            lines.append(
+                f"- _[去重省略] `{format_timestamp(it.start_time, False)} ~ {format_timestamp(it.end_time, False)}` "
+                f"画面切回（{ref_txt}）_{sub_note}"
+            )
+
+    lines.extend(["", f"## 三、完整字幕时间轴（来源：{subtitle_source}；检测带 `{sub_band[0]:.0%}~{sub_band[1]:.0%}`）"])
+    if cues:
+        lines.append("```text")
+        for c in cues:
+            mark = " 🎯" if c.query_hits else (" ★" if c.is_highlight else "")
+            lines.append(f"[{format_timestamp(c.start, False)} - {format_timestamp(c.end, False)}] {c.text}{mark}")
+        lines.append("```")
+    else:
+        lines.append(f"_（{subtitle_source}）_" + (f"  \n> 提示：{asr_hint}" if asr_hint else ""))
+
+    if ocr_ref_cues:
+        lines.extend([
+            "",
+            "### 画面硬字幕参考（用于辅助纠正语音转写的专有名词/同音字）",
+            "```text",
+        ])
+        for c in ocr_ref_cues[:30]:
+            lines.append(f"[{format_timestamp(c.start, False)}] {c.text}")
+        lines.append("```")
+
+    lines.extend(["", "## 四、提问区"])
+    if query:
+        lines.append(f"1. **优先回答用户问题**：{query}")
+        lines.append("2. 附简明时间线与关键视觉依据；若仍有 1~2 秒看不清，请指出起止秒数以便执行 `--zoom 起点 终点` 复看。")
+    else:
+        lines.append("1. 用简洁的时间线概括这段视频讲了什么、核心结论/反转是什么？")
+        lines.append("2. 画面中有哪些关键动作变化、特写小字或容易错过的细节？")
+        lines.append("3. 若有某个 1~2 秒区间仍需看清细节，请直接报出起止秒数以便执行 `--zoom 起点 终点` 复看。")
+    return "\n".join(lines) + "\n"
+
+
+def process_video(
+    video_path: Path,
+    output_dir: Path,
+    preset_name: str = "auto",
+    max_images: Optional[int] = None,
+    sample_fps: Optional[float] = None,
+    grid_spec: Optional[str] = None,
+    subtitle_mode: str = "auto",
+    manual_sub_band: Optional[Tuple[float, float]] = None,
+    ocr_lang: str = "zh-Hans-CN",
+    highlight_roi: bool = True,
+    disable_top_title: bool = False,
+    keep_outro: bool = False,
+    query: str = "",
+    enable_audio: bool = True,
+    save_audio: bool = False,
+    asr_mode: str = "auto",
+    asr_lang: str = "zh",
+    asr_model: str = "small",
+    device: str = "auto",
+    mode: str = "auto",
+    range_start: Optional[float] = None,
+    range_end: Optional[float] = None,
+    enable_contact_sheet: bool = True,
+) -> dict:
+    t0 = time.perf_counter()
+    if max_images is not None and max_images < 1:
+        raise ValueError(f"--max-images 必须 >= 1，当前为: {max_images}")
+    if sample_fps is not None and (not math.isfinite(sample_fps) or sample_fps <= 0):
+        raise ValueError(f"--sample-fps 必须 > 0，当前为: {sample_fps}")
+
+    has_range = (range_start is not None) or (range_end is not None)
+    meta = probe_video_meta(video_path)
+    full_dur = float(meta.get("duration") or 0.0)
+    if has_range:
+        rs_val = max(0.0, float(range_start or 0.0))
+        re_val = float(range_end) if range_end is not None else full_dur
+        if full_dur > 0 and re_val > full_dur:
+            re_val = full_dur
+        if re_val <= rs_val and (full_dur > 0 or range_end is not None):
+            raise ValueError(f"--range 区间无效: {rs_val:.2f}s ~ {re_val:.2f}s（视频总长 {full_dur:.2f}s）。")
+        span_est = max(0.5, re_val - rs_val) if re_val > rs_val else full_dur
+    else:
+        rs_val, re_val = None, None
+        span_est = full_dur
+
+    base_preset = resolve_preset(preset_name, meta, span_duration=span_est if has_range else None)
+    dyn_fps = compute_dynamic_sample_fps(span_est, base_preset, explicit_fps=sample_fps)
+    preset = dataclasses.replace(
+        base_preset,
+        sample_fps=dyn_fps,
+        max_images=max_images if max_images is not None else base_preset.max_images,
+        grid_spec=grid_spec if grid_spec is not None else base_preset.grid_spec,
+        extract_top_title=False if disable_top_title else base_preset.extract_top_title,
+        trim_platform_outro=False if (keep_outro or has_range) else base_preset.trim_platform_outro,
+        audio_guided=enable_audio and base_preset.audio_guided,
+    )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    images_dir = output_dir / "images"
+    if images_dir.exists():
+        shutil.rmtree(images_dir)
+
+    want_clip = bool(query) and bool(importlib.util.find_spec("open_clip"))
+    range_note = f" | 区间 {format_timestamp(rs_val or 0.0, False)}~{format_timestamp(re_val or full_dur, False)}" if has_range else ""
+    log_info(
+        f"[配置] 预设: {preset.name} | {'竖屏' if meta['is_vertical'] else '横屏'} {meta['width']}x{meta['height']} "
+        f"| {meta['duration']:.1f}s{range_note} | 设备: {device}"
+    )
+    log_info(f"[1/4] 亚像素防抖扫描 + 三帧差分 + 自动字幕带探测 ({preset.sample_fps} FPS) ...")
+    metrics, video_info, sub_band, sub_auto = scan_video_dynamics(
+        video_path,
+        preset=preset,
+        manual_sub_band=manual_sub_band,
+        keep_small_bgr=want_clip,
+        range_start=rs_val,
+        range_end=re_val,
+    )
+    band_tag = "自动探测" if sub_auto else ("手动指定" if manual_sub_band else "预设默认（未屏蔽运动区）" if preset.auto_subtitle_band else "预设默认")
+    outro_note = f" | 已裁片尾 ({video_info['outro_trimmed_at']:.1f}s~{video_info['duration']:.1f}s)" if video_info.get("outro_trimmed_at") is not None else ""
+    stream_tag = " | 流式低内存" + ("+跳跃Seek" if video_info.get("jump_seek_used") else "") if video_info.get("streaming_scan") else ""
+    log_info(
+        f"      采样 {video_info['sampled_count']} 帧（跳过 {video_info['blur_count']} 帧模糊帧）"
+        f"| 字幕带: {sub_band[0]:.0%}~{sub_band[1]:.0%} ({band_tag}){outro_note}{stream_tag}"
+    )
+
+    if want_clip:
+        try_clip_query_scoring(metrics, query)
+
+    content_start = float(video_info.get("content_start", 0.0))
+    content_end = float(video_info.get("content_duration", 0.0))
+    effective_span = float(video_info.get("effective_span") or max(0.0, content_end - content_start))
+    audio_offset = float(rs_val or 0.0) if has_range else 0.0
+
+    # 音频通道提取与流式分块分析（支持 --range 精准截取与动态超时）
+    audio = AudioAnalysis()
+    tmp_wav = output_dir / "audio_16k.wav"
+    wav_created = False
+    if enable_audio or save_audio or asr_mode in ("force", "prefer"):
+        ok_wav, audio_backend = extract_audio_wav(
+            video_path,
+            tmp_wav,
+            scratch_dir=output_dir,
+            start_sec=rs_val if has_range else None,
+            end_sec=re_val if has_range else (video_info["outro_trimmed_at"] if video_info.get("outro_trimmed_at") else None),
+            duration_hint=effective_span or full_dur,
+        )
+        if ok_wav:
+            wav_created = True
+            audio = analyze_audio_wav(tmp_wav, backend=audio_backend, max_time=content_end, time_offset=audio_offset)
+            if audio.has_audio:
+                log_info(
+                    f"      [音频] {audio_backend} 提取成功 | 发声占比 {audio.active_ratio:.0%} "
+                    f"| 突增波峰 {len(audio.peaks)} 个 | 静音停顿 {len(audio.silence_gaps)} 处"
+                )
+                if save_audio:
+                    audio.saved_wav = str(tmp_wav)
+
+    log_info(f"[2/4] 提取视频字幕与常驻标题 (模式: {subtitle_mode}, ASR: {asr_mode}) ...")
+    cues: List[SubtitleCue] = []
+    ocr_ref_cues: List[SubtitleCue] = []
+    sub_source = ""
+    top_title = ""
+    asr_hint = ""
+    has_local_asr = any(importlib.util.find_spec(m) for m in ("faster_whisper", "whisper", "funasr_onnx"))
+
+    if subtitle_mode in ("auto", "sidecar"):
+        cues, sub_source = try_sidecar_subtitles(video_path)
+    if not cues and subtitle_mode in ("auto", "soft"):
+        cues, sub_source = try_embedded_soft_subtitles(video_path, scratch_dir=output_dir)
+
+    if cues and has_range:
+        r_lo = float(rs_val) if rs_val is not None else content_start
+        r_hi = float(re_val) if re_val is not None else content_end
+        cues = [c for c in cues if min(c.end, r_hi) - max(c.start, r_lo) > 0.05]
+
+    # ASR 优先路径（--asr prefer，或较长口播视频跳过海量 OCR 直出完整转写）
+    prefer_asr_now = (
+        not cues
+        and subtitle_mode == "auto"
+        and wav_created
+        and has_local_asr
+        and (
+            (asr_mode == "prefer" and audio.active_ratio >= 0.12)
+            or (asr_mode == "auto" and effective_span >= 240.0 and audio.has_audio and audio.active_ratio >= 0.30)
+        )
+    )
+    if prefer_asr_now:
+        asr_cues, asr_src = try_local_asr(
+            tmp_wav, max_time=content_end, lang=asr_lang, device=device, asr_model=asr_model, time_offset=audio_offset
+        )
+        if asr_cues:
+            cues, sub_source = asr_cues, asr_src
+
+    need_hard = (subtitle_mode == "hard") or (subtitle_mode == "auto" and not cues)
+    need_title = preset.extract_top_title and subtitle_mode != "none"
+    hard_cues_raw: List[SubtitleCue] = []
+    if need_hard or need_title:
+        hard_cues, hard_src, top_title = extract_hard_subs_and_title(
+            video_path, metrics, video_info, sub_band=sub_band, preset=preset,
+            need_hard_subs=need_hard, ocr_lang=ocr_lang, scratch_dir=output_dir,
+            sub_band_strict=(sub_auto or manual_sub_band is not None or not preset.auto_subtitle_band),
+            device=device,
+        )
+        if need_hard and hard_cues:
+            hard_cues_raw = hard_cues
+            cues, sub_source = hard_cues, hard_src
+
+    # 本地 ASR 兜底 & OCR+ASR 协同补全（高发声视频硬字幕残缺时自动互补，保留 OCR 供专有名词纠偏）
+    need_asr_augment = (
+        asr_mode == "auto"
+        and subtitle_mode == "auto"
+        and bool(hard_cues_raw)
+        and has_local_asr
+        and should_augment_ocr_with_asr(hard_cues_raw, audio, effective_span)
+    )
+    should_asr = (
+        (asr_mode == "force")
+        or (asr_mode == "auto" and not cues and subtitle_mode != "none" and audio.has_audio)
+        or (asr_mode == "prefer" and not cues and subtitle_mode != "none" and audio.has_audio)
+        or need_asr_augment
+    )
+    if should_asr and wav_created:
+        if need_asr_augment:
+            log_info(f"      [字幕协同] 检测到高发声视频硬字幕 OCR 仅覆盖 {len(hard_cues_raw)} 条，自动启用本地 ASR 补全并保留 OCR 参考 ...")
+        asr_cues, asr_src = try_local_asr(
+            tmp_wav, max_time=content_end, lang=asr_lang, device=device, asr_model=asr_model, time_offset=audio_offset
+        )
+        if asr_cues:
+            if hard_cues_raw:
+                ocr_ref_cues = [c for c in hard_cues_raw if score_ocr_candidate(c.text) >= 5.0]
+                sub_source = f"{asr_src} + 画面硬字幕参考 ({len(ocr_ref_cues)} 条)"
+            else:
+                sub_source = asr_src
+            cues = asr_cues
+        elif audio.has_audio and not cues:
+            if has_local_asr:
+                asr_hint = "已运行本地 ASR，但未检出有效人声字幕（可能为纯音乐/环境音，或模型加载受限；可加 `--save-audio` 导出音轨复核）。"
+            else:
+                asr_hint = "检测到有效音轨但未安装本地 ASR；若该视频依赖口播/对话，可安装 `pip install faster-whisper`（或加 `--save-audio` 导出音轨供模型直接听）。"
+
+    # 若用户不需要保留 WAV，清理临时文件
+    if wav_created and not save_audio and tmp_wav.exists():
+        tmp_wav.unlink(missing_ok=True)
+
+    query_terms = extract_query_terms(query)
+    cues = annotate_cues(cues, query_terms=query_terms)
+
+    if subtitle_mode == "none" and not cues:
+        sub_source = "已关闭字幕提取"
+    elif not sub_source:
+        sub_source = "未检出有效字幕"
+
+    if cues:
+        export_subtitles_srt(cues, output_dir / "subtitles.srt")
+
+    total_cuts = int(video_info.get("hard_cuts_count", 0)) + int(video_info.get("soft_cuts_count", 0))
+    eff_mode = resolve_effective_mode(
+        requested_mode=mode,
+        content_duration=effective_span,
+        total_cuts=total_cuts,
+        cues_count=len(cues),
+        preset_name=preset.name,
+        has_range=has_range,
+    )
+    total_frames = max(1, int(video_info.get("total_frames") or 0))
+    prompt_path = output_dir / "prompt_for_ai.md"
+
+    # ---- 分支 A：长视频分层章节总览模式 (--mode index) ----
+    if eff_mode == "index":
+        log_info(f"[3/4] 长视频分层索引模式：平滑切分章节并渲染 4×4 总览接触表 ...")
+        chapters = segment_video_chapters(metrics, cues, audio, preset)
+        images_dir.mkdir(parents=True, exist_ok=True)
+        sheet_files: List[str] = []
+        per_sheet = 16
+        for page_i in range(0, len(chapters), per_sheet):
+            chunk = chapters[page_i:page_i + per_sheet]
+            page_no = page_i // per_sheet + 1
+            s_name = f"{page_no:02d}_chapter_sheet_p{page_no}.jpg"
+            entries = []
+            for local_idx, ch in enumerate(chunk, start=1):
+                ch.sheet_filename = s_name
+                ch.cell_index = local_idx
+                lbl = f"Ch{ch.chapter_id} {format_timestamp(ch.start_sec, False)}-{format_timestamp(ch.end_sec, False)}"
+                entries.append((ch.rep_frame_idx, lbl))
+            hdr = (
+                f"章节总览接触表 P{page_no}（Ch{chunk[0].chapter_id}~Ch{chunk[-1].chapter_id} / 共 {len(chapters)} 章）| "
+                f"{video_path.name}"
+            )
+            saved = render_contact_sheet(
+                video_path, entries, images_dir / s_name, header_title=hdr, is_vertical=bool(video_info.get("is_vertical"))
+            )
+            if saved is not None:
+                sheet_files.append(s_name)
+
+        log_info("[4/4] 生成 chapters.json、overview.md 与声画诊断曲线图 ...")
+        save_diagnostic_plot(metrics, [], cues, audio, preset, output_dir / "motion_curve.png", chapters=chapters)
+        chapters_payload = [
+            {
+                **dataclasses.asdict(ch),
+                "start_ts": format_timestamp(ch.start_sec, False),
+                "end_ts": format_timestamp(ch.end_sec, False),
+                "duration_sec": round(ch.end_sec - ch.start_sec, 2),
+                "drilldown_args": ["--range", format_timestamp(ch.start_sec, False), format_timestamp(ch.end_sec, False), "--mode", "digest"],
+            }
+            for ch in chapters
+        ]
+        chapters_json_path = output_dir / "chapters.json"
+        chapters_json_path.write_text(json.dumps(chapters_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        overview_md = build_index_overview_markdown(
+            video_path, video_info, preset, chapters, sheet_files, cues, sub_source, ocr_ref_cues, audio,
+            query=query, asr_hint=asr_hint,
+        )
+        overview_path = output_dir / "overview.md"
+        overview_path.write_text(overview_md, encoding="utf-8")
+        prompt_path.write_text(overview_md, encoding="utf-8")
+
+        img_abs = [str(images_dir / fn) for fn in sheet_files]
+        extracted_frames_total = len(chapters)
+        frame_reduction_pct = round(max(0.0, (1.0 - extracted_frames_total / total_frames) * 100.0), 2)
+        elapsed_sec = round(time.perf_counter() - t0, 2)
+        summary = {
+            "status": "ok",
+            "mode": "index",
+            "video": str(video_path),
+            "preset": preset.name,
+            "resolution": f"{video_info['width']}x{video_info['height']}",
+            "is_vertical": video_info["is_vertical"],
+            "duration_sec": round(video_info["duration"], 2),
+            "content_duration_sec": round(content_end, 2),
+            "effective_span_sec": round(effective_span, 2),
+            "range_sec": video_info.get("range_sec"),
+            "outro_trimmed_at_sec": round(video_info["outro_trimmed_at"], 2) if video_info.get("outro_trimmed_at") is not None else None,
+            "total_frames": int(video_info.get("total_frames") or 0),
+            "effective_sample_fps": video_info.get("effective_sample_fps", preset.sample_fps),
+            "streaming_scan": bool(video_info.get("streaming_scan", False)),
+            "jump_seek_used": bool(video_info.get("jump_seek_used", False)),
+            "blur_frames_skipped": video_info["blur_count"],
+            "hard_cuts_count": video_info.get("hard_cuts_count", 0),
+            "soft_cuts_count": video_info.get("soft_cuts_count", 0),
+            "device": device,
+            "asr_model": asr_model,
+            "audio": {
+                "has_audio": audio.has_audio,
+                "backend": audio.backend,
+                "active_ratio": audio.active_ratio,
+                "peaks": [dataclasses.asdict(p) for p in audio.peaks],
+                "silence_gaps_count": len(audio.silence_gaps),
+                "saved_wav": audio.saved_wav,
+            },
+            "subtitle_band": list(sub_band),
+            "subtitle_band_auto_detected": sub_auto,
+            "top_title": top_title,
+            "query": query,
+            "query_terms": query_terms,
+            "max_images_budget": len(sheet_files),
+            "images_count": len(sheet_files),
+            "contact_sheets": sheet_files,
+            "contact_sheet_paths": img_abs,
+            "extracted_frames_total": extracted_frames_total,
+            "estimated_frame_reduction_pct": frame_reduction_pct,
+            "dedup_revisits_skipped": 0,
+            "images": sheet_files,
+            "image_paths": img_abs,
+            "chapters_count": len(chapters),
+            "chapters_json": str(chapters_json_path),
+            "overview_markdown": str(overview_path),
+            "subtitles_count": len(cues),
+            "ocr_reference_count": len(ocr_ref_cues),
+            "subtitle_source": sub_source,
+            "asr_hint": asr_hint,
+            "elapsed_sec": elapsed_sec,
+            "output_dir": str(output_dir),
+            "prompt_markdown": str(prompt_path),
+            "diagnostic_plot": str(output_dir / "motion_curve.png"),
+        }
+        (output_dir / "manifest.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        return summary
+
+    # ---- 分支 B：精读浓缩模式 (--mode digest，含快剪/中长视频总览接触表) ----
+    effective_max_images = (
+        preset.max_images
+        if max_images is not None
+        else compute_adaptive_max_images(
+            preset,
+            content_duration=effective_span,
+            hard_cuts=int(video_info.get("hard_cuts_count", 0)),
+            soft_cuts=int(video_info.get("soft_cuts_count", 0)),
+        )
+    )
+    budget_note = f"上限 {effective_max_images} 张图" + (
+        f"（按时长/切镜密度由 {preset.max_images} 自动扩容）" if effective_max_images != preset.max_images else ""
+    )
+    log_info(f"[3/4] 视觉 + 音频 + 字幕联合规划 ({budget_note}" + (f", query词={query_terms[:5]}" if query_terms else "") + ") ...")
+    planned = plan_visual_digest(
+        metrics, video_info, cues=cues, audio=audio, preset=preset,
+        max_images=effective_max_images, grid_spec=preset.grid_spec,
+    )
+    rendered = render_digest_images(
+        video_path,
+        planned,
+        images_dir=images_dir,
+        highlight_roi=highlight_roi,
+        dedup_ref_max_dist=max(0.20, preset.dedup_threshold * 1.45),
+    )
+
+    contact_sheet_name = ""
+    if enable_contact_sheet and preset.name != "slides":
+        cs = build_shot_overview_sheet(video_path, metrics, video_info, preset, images_dir)
+        if cs:
+            contact_sheet_name = cs
+            log_info(f"      [总览表] 已附加全片分镜总览接触表: {cs}")
+
+    log_info("[4/4] 生成图文同步 AI 导读包与声画诊断曲线图 ...")
+    save_diagnostic_plot(metrics, rendered, cues, audio, preset, output_dir / "motion_curve.png")
+    prompt_md = build_ai_prompt_markdown(
+        video_path.name, video_info, preset, rendered, cues, sub_source, top_title, sub_band, audio,
+        query=query, asr_hint=asr_hint, contact_sheet_name=contact_sheet_name, ocr_ref_cues=ocr_ref_cues,
+    )
+    prompt_path.write_text(prompt_md, encoding="utf-8")
+
+    img_items = [it for it in rendered if it.image_filename]
+    img_files = [it.image_filename for it in img_items]
+    img_abs = [str(images_dir / fn) for fn in img_files]
+    cs_list = [contact_sheet_name] if contact_sheet_name else []
+    cs_abs = [str(images_dir / fn) for fn in cs_list]
+    revisit_cnt = sum(1 for it in rendered if it.kind == "revisit")
+    extracted_frames_total = sum(len(it.frame_indices) for it in img_items)
+    frame_reduction_pct = round(max(0.0, (1.0 - extracted_frames_total / total_frames) * 100.0), 2)
+    elapsed_sec = round(time.perf_counter() - t0, 2)
+    summary = {
+        "status": "ok",
+        "mode": "digest",
+        "video": str(video_path),
+        "preset": preset.name,
+        "resolution": f"{video_info['width']}x{video_info['height']}",
+        "is_vertical": video_info["is_vertical"],
+        "duration_sec": round(video_info["duration"], 2),
+        "content_duration_sec": round(content_end, 2),
+        "effective_span_sec": round(effective_span, 2),
+        "range_sec": video_info.get("range_sec"),
+        "outro_trimmed_at_sec": round(video_info["outro_trimmed_at"], 2) if video_info.get("outro_trimmed_at") is not None else None,
+        "total_frames": int(video_info.get("total_frames") or 0),
+        "effective_sample_fps": video_info.get("effective_sample_fps", preset.sample_fps),
+        "streaming_scan": bool(video_info.get("streaming_scan", False)),
+        "jump_seek_used": bool(video_info.get("jump_seek_used", False)),
+        "blur_frames_skipped": video_info["blur_count"],
+        "hard_cuts_count": video_info.get("hard_cuts_count", 0),
+        "soft_cuts_count": video_info.get("soft_cuts_count", 0),
+        "device": device,
+        "asr_model": asr_model,
+        "audio": {
+            "has_audio": audio.has_audio,
+            "backend": audio.backend,
+            "active_ratio": audio.active_ratio,
+            "peaks": [dataclasses.asdict(p) for p in audio.peaks],
+            "silence_gaps_count": len(audio.silence_gaps),
+            "saved_wav": audio.saved_wav,
+        },
+        "subtitle_band": list(sub_band),
+        "subtitle_band_auto_detected": sub_auto,
+        "top_title": top_title,
+        "query": query,
+        "query_terms": query_terms,
+        "max_images_budget": effective_max_images,
+        "images_count": len(img_files),
+        "contact_sheets": cs_list,
+        "contact_sheet_paths": cs_abs,
+        "extracted_frames_total": extracted_frames_total,
+        "estimated_frame_reduction_pct": frame_reduction_pct,
+        "dedup_revisits_skipped": revisit_cnt,
+        "images": img_files,
+        "image_paths": img_abs,
+        "chapters_count": 0,
+        "chapters_json": "",
+        "overview_markdown": "",
+        "subtitles_count": len(cues),
+        "ocr_reference_count": len(ocr_ref_cues),
+        "subtitle_source": sub_source,
+        "asr_hint": asr_hint,
+        "elapsed_sec": elapsed_sec,
+        "output_dir": str(output_dir),
+        "prompt_markdown": str(prompt_path),
+        "diagnostic_plot": str(output_dir / "motion_curve.png"),
+    }
+    (output_dir / "manifest.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    return summary
+
+
+# ============================================================================
+# CLI 入口（支持单文件 / 目录批量 / URL 链接 / 多区间 --zoom / --check-env）
+# ============================================================================
+
+def main() -> None:
+    global _LOG_TO_STDERR
+    parser = argparse.ArgumentParser(
+        description="Video-AI-Digest v4.0：面向多模态大模型 / AI Agent 的智能视频浓缩、长视频分层索引与 GPU 加速字幕工具"
+    )
+    parser.add_argument("target", nargs="?", type=str, help="输入视频路径、包含多个视频的文件夹路径，或网页链接 (http/https)")
+    parser.add_argument("-o", "--output", type=Path, default=None, help="输出目录（默认 output/<视频名>）")
+    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "short", "vlog", "long", "slides"], help="场景预设（新增 slides PPT/网课翻页模式）")
+    parser.add_argument("--mode", type=str, default="auto", choices=["auto", "digest", "index"], help="输出模式：auto（按时长与信息密度平滑自适应）| digest（精读浓缩）| index（长视频章节总览）")
+    parser.add_argument("--range", nargs=2, type=str, metavar=("START", "END"), default=None, help="仅处理指定时间区间（支持秒数、MM:SS 或 HH:MM:SS，适合长视频下钻精读）")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="推理加速设备（默认 auto：有可用 CUDA 自动加速并安全回退 CPU）")
+    parser.add_argument("--max-images", type=int, default=None, help="覆盖预设的最大输出图片数")
+    parser.add_argument("--sample-fps", type=float, default=None, help="覆盖动态平滑计算的扫描帧率")
+    parser.add_argument("--grid", type=str, default=None, choices=["auto", "2x2", "2x3", "2x4", "3x2", "3x3", "4x3"], help="覆盖动作拼图布局")
+    parser.add_argument("--no-contact-sheet", action="store_true", help="关闭快剪/中长视频自动附加的全片分镜总览接触表")
+    parser.add_argument("--query", type=str, default="", help="按用户问题定向加权抽帧（支持中英文关键词 + 可选 CLIP）")
+    parser.add_argument("--subtitle-mode", type=str, default="auto", choices=["auto", "sidecar", "soft", "hard", "none"], help="字幕提取模式")
+    parser.add_argument("--subtitle-band", type=str, default=None, help="手动指定硬字幕纵向比例范围，如 0.58,0.82")
+    parser.add_argument("--no-top-title", action="store_true", help="关闭短视频顶部常驻大标题提取")
+    parser.add_argument("--keep-outro", action="store_true", help="保留末尾平台黑/白屏引导片尾页")
+    parser.add_argument("--no-audio", action="store_true", help="关闭音频能量分析")
+    parser.add_argument("--save-audio", action="store_true", help="在输出目录保留 16kHz 单声道 audio_16k.wav")
+    parser.add_argument("--asr", type=str, default="auto", choices=["auto", "prefer", "off", "force"], help="本地 ASR 策略：auto（无字幕或硬字幕残缺时自动互补）| prefer（优先口播转写）| force | off")
+    parser.add_argument("--asr-model", type=str, default="small", choices=["tiny", "base", "small", "medium", "large-v3-turbo"], help="faster-whisper 模型尺寸（默认 small；有 GPU 可选 medium/large-v3-turbo）")
+    parser.add_argument("--asr-lang", type=str, default="zh", help="ASR 语言代码（默认 zh，可设 auto/en）")
+    parser.add_argument("--ocr-lang", type=str, default="zh-Hans-CN", help="Windows OCR 语言标签")
+    parser.add_argument("--no-roi-box", action="store_true", help="关闭动作网格图内的三帧差分红框")
+
+    parser.add_argument(
+        "--zoom", nargs=2, type=str, action="append", metavar=("START", "END"),
+        help="放大镜精读模式：导出 [START, END] 高清拼图（支持秒数、MM:SS 或 HH:MM:SS，可重复传入多个区间）",
+    )
+    parser.add_argument("--zoom-frames", type=int, default=8, help="每个放大镜区间抽取帧数（默认 8）")
+    parser.add_argument("--zoom-raw", action="store_true", help="放大镜模式同时保存单张无损原帧")
+
+    parser.add_argument("--json", action="store_true", help="仅向 stdout 输出紧凑 JSON 结果（日志输出到 stderr，适合 Agent 调用）")
+    parser.add_argument("--check-env", action="store_true", help="检查本地内置能力与可选增强依赖状态")
+
+    args = parser.parse_args()
+    _LOG_TO_STDERR = bool(args.json)
+
+    if args.check_env:
+        env = check_environment()
+        if args.json:
+            print(json.dumps(env, ensure_ascii=False, indent=2))
+        else:
+            print(f"Python {env['python']} ({env['platform']})")
+            print("核心依赖   :", env["core"])
+            print("Windows零依赖:", env["native_windows_zero_dep"])
+            print("GPU 加速   :", env.get("gpu_acceleration", {}))
+            print("\n可选增强组件：")
+            for k, v in env["optional_enhancers"].items():
+                mark = "✅ 已安装" if v["installed"] else "⬜ 未安装"
+                print(f"  - {k:<22} {mark} | {v['benefit']}" + ("" if v["installed"] else f" -> {v['install']}"))
+        return
+
+    if not args.target:
+        parser.error("请提供输入视频路径、目录路径或 URL（或使用 --check-env 自检环境）。")
+
+    if args.max_images is not None and args.max_images < 1:
+        parser.error("--max-images 必须为 >= 1 的整数。")
+    if args.sample_fps is not None and (not math.isfinite(args.sample_fps) or args.sample_fps <= 0):
+        parser.error("--sample-fps 必须为 > 0 的数值。")
+    if args.zoom_frames is not None and args.zoom_frames < 1:
+        parser.error("--zoom-frames 必须为 >= 1 的整数。")
+
+    manual_band = None
+    if args.subtitle_band:
+        try:
+            manual_band = parse_subtitle_band(args.subtitle_band)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    range_start_sec: Optional[float] = None
+    range_end_sec: Optional[float] = None
+    if args.range:
+        try:
+            range_start_sec = parse_timecode(args.range[0])
+            range_end_sec = parse_timecode(args.range[1])
+            if range_end_sec <= range_start_sec:
+                raise ValueError(f"--range 终点 ({args.range[1]}) 必须大于起点 ({args.range[0]})。")
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    parsed_zooms: List[Tuple[float, float]] = []
+    if args.zoom:
+        try:
+            parsed_zooms = [(parse_timecode(s), parse_timecode(e)) for s, e in args.zoom]
+        except ValueError as exc:
+            parser.error(f"--zoom 参数无效: {exc}")
+
+    # 1. URL 链接输入
+    is_url = bool(re.match(r"^https?://", args.target.strip(), flags=re.IGNORECASE))
+    if is_url:
+        base_out = args.output.resolve() if args.output else (Path.cwd() / "output" / "url_video")
+        video_path = download_video_url(args.target.strip(), base_out)
+        targets = [video_path]
+        is_batch = False
+    else:
+        p = Path(args.target).resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"找不到输入路径: {p}")
+        if p.is_dir():
+            targets = sorted([f for f in p.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS])
+            if not targets:
+                raise RuntimeError(f"目录中未找到支持的视频文件: {p}")
+            is_batch = True
+        else:
+            targets = [p]
+            is_batch = False
+
+    # 2. 多区间放大镜模式
+    if parsed_zooms:
+        if is_batch:
+            raise ValueError("--zoom 仅支持单个视频文件。")
+        vp = targets[0]
+        out_dir = args.output.resolve() if args.output else (Path.cwd() / "output" / vp.stem)
+        zoom_results = [
+            export_zoom_clip(vp, out_dir, s, e, num_frames=args.zoom_frames, save_raw_frames=args.zoom_raw)
+            for s, e in parsed_zooms
+        ]
+        if args.json:
+            print(json.dumps({"mode": "zoom", "results": zoom_results}, ensure_ascii=False, indent=2))
+        else:
+            for r in zoom_results:
+                print(f"放大镜精读已导出 ({r['range_sec'][0]}s ~ {r['range_sec'][1]}s): {r['zoom_dir']}")
+                print(f"  文件: {r['files']}")
+        return
+
+    # 3. 单视频或批量目录处理
+    summaries: List[dict] = []
+    batch_root = (args.output.resolve() if args.output else (Path.cwd() / "output" / Path(args.target).resolve().name)) if is_batch else None
+    stem_counts: Dict[str, int] = {}
+    if is_batch:
+        for vp in targets:
+            key = vp.stem.lower()
+            stem_counts[key] = stem_counts.get(key, 0) + 1
+
+    for idx_v, vp in enumerate(targets, start=1):
+        if is_batch:
+            log_info(f"\n========== [{idx_v}/{len(targets)}] 批量处理: {vp.name} ==========")
+            folder_name = f"{vp.stem}_{vp.suffix.lstrip('.').lower()}" if stem_counts.get(vp.stem.lower(), 0) > 1 else vp.stem
+            out_dir = batch_root / folder_name  # type: ignore[operator]
+        else:
+            out_dir = args.output.resolve() if args.output else (Path.cwd() / "output" / vp.stem)
+
+        try:
+            s = process_video(
+                video_path=vp,
+                output_dir=out_dir,
+                preset_name=args.preset,
+                max_images=args.max_images,
+                sample_fps=args.sample_fps,
+                grid_spec=args.grid,
+                subtitle_mode=args.subtitle_mode,
+                manual_sub_band=manual_band,
+                ocr_lang=args.ocr_lang,
+                highlight_roi=not args.no_roi_box,
+                disable_top_title=args.no_top_title,
+                keep_outro=args.keep_outro,
+                query=args.query,
+                enable_audio=not args.no_audio,
+                save_audio=args.save_audio,
+                asr_mode=args.asr,
+                asr_lang=args.asr_lang,
+                asr_model=args.asr_model,
+                device=args.device,
+                mode=args.mode,
+                range_start=range_start_sec,
+                range_end=range_end_sec,
+                enable_contact_sheet=not args.no_contact_sheet,
+            )
+            summaries.append(s)
+        except Exception as exc:
+            if not is_batch:
+                raise
+            log_info(f"      [错误] 跳过失败视频 {vp.name}: {exc}")
+            summaries.append({
+                "status": "error",
+                "video": str(vp),
+                "output_dir": str(out_dir),
+                "error": str(exc),
+            })
+
+    if is_batch and batch_root is not None:
+        batch_root.mkdir(parents=True, exist_ok=True)
+        (batch_root / "batch_manifest.json").write_text(json.dumps(summaries, ensure_ascii=False, indent=2), encoding="utf-8")
+        ok_cnt = sum(1 for s in summaries if s.get("status") != "error")
+        err_cnt = len(summaries) - ok_cnt
+        md_lines = [
+            f"# 批量视频浓缩索引（共 {len(summaries)} 个视频：成功 {ok_cnt} / 失败 {err_cnt}）",
+            "",
+        ]
+        for s in summaries:
+            if s.get("status") == "error":
+                md_lines.append(f"- ❌ **`{Path(s['video']).name}`**（处理失败：`{s.get('error', '')}`）")
+            else:
+                md_lines.append(
+                    f"- ✅ **`{Path(s['video']).name}`**（{s['duration_sec']}s, `{s['preset']}`, {s['images_count']} 图, "
+                    f"{s['subtitles_count']} 字幕, {s.get('elapsed_sec', 0)}s）→ `{s['prompt_markdown']}`"
+                )
+        (batch_root / "batch_index.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(summaries if is_batch else summaries[0], ensure_ascii=False, indent=2))
+    else:
+        for s in summaries:
+            if s.get("status") == "error":
+                print(f"\n================ 处理失败: {Path(s['video']).name} ================")
+                print(f"错误原因   : {s.get('error', '')}")
+                continue
+            print("\n================ 处理完成 ================")
+            print(f"输出模式   : {s.get('mode', 'digest')} | 预设: {s['preset']} ({s['resolution']}, {s['duration_sec']}s, 有效扫描 {s.get('effective_sample_fps', '-')} FPS, 耗时 {s.get('elapsed_sec', 0)}s)")
+            print(f"转场检测   : 硬切 {s.get('hard_cuts_count', 0)} 处 / 渐变软转场 {s.get('soft_cuts_count', 0)} 处")
+            print(f"输出目录   : {s['output_dir']}")
+            if s.get("mode") == "index":
+                print(f"章节索引   : 共 {s.get('chapters_count', 0)} 章 -> {s.get('chapters_json', '')}")
+                print(f"总览接触表 : {s.get('contact_sheets', [])}")
+            else:
+                print(f"生成图片数 : {s['images_count']} 张（精选 {s.get('extracted_frames_total', 0)} 帧，去重省略 {s['dedup_revisits_skipped']} 处回切）")
+                print(f"图片列表   : {s['images']}")
+                if s.get("contact_sheets"):
+                    print(f"分镜总览表 : {s['contact_sheets']}")
+            if s["audio"]["has_audio"]:
+                print(f"音频分析   : {s['audio']['backend']} | 发声占比 {s['audio']['active_ratio']:.0%} | 突增波峰 {len(s['audio']['peaks'])} 个")
+            if s["top_title"]:
+                print(f"常驻标题   : {s['top_title']}")
+            print(f"提取字幕数 : {s['subtitles_count']} 条 ({s['subtitle_source']})")
+            if s["asr_hint"]:
+                print(f"ASR 提示   : {s['asr_hint']}")
+            print(f"AI 导读文档: {s['prompt_markdown']}")
+
+
+if __name__ == "__main__":
+    main()

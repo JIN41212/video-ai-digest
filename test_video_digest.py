@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Video-AI-Digest v4.0 自动化回归测试套件（单元测试 + 合成场景端到端集成测试）
+
+运行方式：
+    python -m unittest test_video_digest.py -v
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+PROJECT_DIR = Path(__file__).resolve().parent
+SCRIPT_PATH = PROJECT_DIR / "video_digest.py"
+SKILL_SCRIPT_PATH = Path(r"C:\Users\qianj\.gemini\config\skills\video-ai-digest\scripts\video_digest.py")
+
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+import video_digest as vd  # noqa: E402
+
+
+def _load_font(size: int):
+    for p in (r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"):
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size=size)
+    return ImageFont.load_default()
+
+
+def _write_video(path: Path, frames_bgr, fps: float = 24.0, fourcc: str = "mp4v") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames_bgr[0].shape[:2]
+    # OpenCV VideoWriter 在部分 Windows 构建下对非 ASCII 路径不友好，先写 ASCII 临时文件再 move
+    tmp_path = path.parent / f"_tmp_writer_{abs(hash(path.name)) % 100000}{path.suffix}"
+    writer = cv2.VideoWriter(str(tmp_path), cv2.VideoWriter_fourcc(*fourcc), fps, (w, h))
+    if not writer.isOpened():
+        raise RuntimeError(f"VideoWriter 打开失败: {tmp_path}")
+    for f in frames_bgr:
+        writer.write(f)
+    writer.release()
+    if path.exists():
+        path.unlink()
+    shutil.move(str(tmp_path), str(path))
+
+
+def _make_textured_scene(w: int, h: int, bg_rgb=(210, 200, 185), seed: int = 42) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    img = np.full((h, w, 3), bg_rgb[::-1], dtype=np.uint8)
+    for _ in range(36):
+        x1 = int(rng.integers(20, w - 60))
+        y1 = int(rng.integers(20, h - 60))
+        bw = int(rng.integers(24, 90))
+        bh = int(rng.integers(24, 80))
+        color = tuple(int(c) for c in rng.integers(35, 220, size=3))
+        cv2.rectangle(img, (x1, y1), (x1 + bw, y1 + bh), color, thickness=-1)
+        cv2.rectangle(img, (x1, y1), (x1 + bw, y1 + bh), (25, 25, 25), thickness=2)
+    for _ in range(25):
+        cx = int(rng.integers(40, w - 40))
+        cy = int(rng.integers(40, h - 40))
+        rad = int(rng.integers(10, 32))
+        color = tuple(int(c) for c in rng.integers(30, 230, size=3))
+        cv2.circle(img, (cx, cy), rad, color, thickness=3)
+    return img
+
+
+def _make_wav(path: Path, samples: np.ndarray, sr: int = 16000) -> None:
+    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+
+class TestVideoDigestUnit(unittest.TestCase):
+    def test_format_timestamp_carryover(self):
+        self.assertEqual(vd.format_timestamp(0.0), "00:00.000")
+        self.assertEqual(vd.format_timestamp(-3.2), "00:00.000")
+        self.assertEqual(vd.format_timestamp(float("nan")), "00:00.000")
+        self.assertEqual(vd.format_timestamp(59.9999), "01:00.000")
+        self.assertEqual(vd.format_timestamp(3599.9999), "01:00:00.000")
+        self.assertEqual(vd.format_timestamp(61.5, include_ms=False), "01:01")
+        self.assertEqual(vd.format_srt_timestamp(59.9999), "00:01:00,000")
+        self.assertEqual(vd.format_srt_timestamp(3599.9999), "01:00:00,000")
+
+    def test_sanitize_fps(self):
+        self.assertEqual(vd.sanitize_fps(None), 25.0)
+        self.assertEqual(vd.sanitize_fps(0.0), 25.0)
+        self.assertEqual(vd.sanitize_fps(-30.0), 25.0)
+        self.assertEqual(vd.sanitize_fps(float("nan")), 25.0)
+        self.assertEqual(vd.sanitize_fps(float("inf")), 25.0)
+        self.assertEqual(vd.sanitize_fps(1000.0), 25.0)
+        self.assertAlmostEqual(vd.sanitize_fps(29.97), 29.97, places=2)
+        self.assertAlmostEqual(vd.sanitize_fps(60.0), 60.0, places=2)
+
+    def test_parse_subtitle_band(self):
+        self.assertEqual(vd.parse_subtitle_band("0.58, 0.82"), (0.58, 0.82))
+        for bad in ("0.5", "a,b", "-0.1,0.5", "0.2,1.2", "0.8,0.4", "0.5,0.52", "nan,0.8"):
+            with self.assertRaises(ValueError, msg=f"应拒绝非法参数: {bad}"):
+                vd.parse_subtitle_band(bad)
+
+    def test_extract_query_terms_balanced(self):
+        t1 = vd.extract_query_terms("请问这个视频的防伪备案号和喷头水雾细节是什么呢？")
+        self.assertIn("防伪备案号", t1)
+        self.assertIn("喷头水雾细节", t1)
+        self.assertNotIn("请问", t1)
+        self.assertNotIn("什么", t1)
+
+        # 多组超长词段时，所有完整词段都必须保留，不被第一个长词的 2-gram 挤出前 16
+        t2 = vd.extract_query_terms("超长第一组测试关键词和超长第二组隐藏菜单以及SPF50防晒喷雾水雾")
+        self.assertIn("spf50", t2)
+        self.assertIn("超长第一组测试关键词", t2)
+        self.assertIn("超长第二组隐藏菜单", t2)
+        self.assertIn("防晒喷雾水雾", t2)
+        self.assertLessEqual(len(t2), 16)
+
+    def test_subtitle_parsers_and_noise_filter(self):
+        srt = (
+            "1\n00:00:00,500 --> 00:00:02,000\n<b>注意看</b>第一句\n\n"
+            "2\n00:00:02,200 --> 00:00:03,500\n注意看第一句\n\n"
+            "3\n00:00:04,000 --> 00:00:05,200\n抖音搜索 明天剪\n\n"
+            "4\n00:00:05,500 --> 00:00:06,500\n丶 - 一丿\n\n"
+            "5\n00:00:07,000 --> 00:00:09,000\n最后揭晓反转结果\n"
+        )
+        cues = vd.parse_srt_or_vtt(srt)
+        self.assertEqual(len(cues), 2)
+        self.assertEqual(cues[0].text, "注意看第一句")
+        self.assertAlmostEqual(cues[0].end, 3.5, places=2)
+        self.assertTrue(cues[0].is_highlight)
+        self.assertEqual(cues[1].text, "最后揭晓反转结果")
+
+        ass = (
+            "[Events]\n"
+            "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}第一行\\N第二行\n"
+        )
+        acues = vd.parse_ass(ass)
+        self.assertEqual(len(acues), 1)
+        self.assertIn("第一行", acues[0].text)
+        self.assertIn("第二行", acues[0].text)
+
+    def test_grid_layout_selection(self):
+        self.assertEqual(vd.choose_optimal_grid_layout(720, 1280, 8, "auto"), (2, 4))
+        self.assertEqual(vd.choose_optimal_grid_layout(720, 1280, 6, "auto"), (2, 3))
+        self.assertEqual(vd.choose_optimal_grid_layout(1000, 1000, 9, "auto"), (3, 3))
+        self.assertEqual(vd.choose_optimal_grid_layout(1920, 1080, 9, "auto"), (3, 3))
+        self.assertEqual(vd.choose_optimal_grid_layout(1920, 1080, 6, "auto"), (3, 2))
+        self.assertEqual(vd.choose_optimal_grid_layout(1920, 1080, 6, "2x3"), (2, 3))
+
+    def test_analyze_audio_wav_peaks_and_silence(self):
+        sr = 16000
+        dur = 8.0
+        t = np.arange(int(sr * dur), dtype=np.float32) / sr
+        with tempfile.TemporaryDirectory(prefix="vd_audio_") as td:
+            p_sig = Path(td) / "sig.wav"
+            rng = np.random.default_rng(7)
+            sig = 0.025 * rng.standard_normal(t.size).astype(np.float32)
+            # 在 2.5s 和 6.0s 注入两段明显爆音
+            sig[(t >= 2.5) & (t < 2.9)] += 0.65 * np.sin(2 * np.pi * 440 * t[(t >= 2.5) & (t < 2.9)])
+            sig[(t >= 6.0) & (t < 6.4)] += 0.72 * np.sin(2 * np.pi * 660 * t[(t >= 6.0) & (t < 6.4)])
+            _make_wav(p_sig, sig, sr=sr)
+
+            res = vd.analyze_audio_wav(p_sig, backend="test", max_time=dur)
+            self.assertTrue(res.has_audio)
+            peak_ts = [p.timestamp for p in res.peaks]
+            self.assertTrue(any(abs(pt - 2.5) <= 0.35 for pt in peak_ts), f"未命中 2.5s 波峰: {peak_ts}")
+            self.assertTrue(any(abs(pt - 6.0) <= 0.35 for pt in peak_ts), f"未命中 6.0s 波峰: {peak_ts}")
+
+            p_sil = Path(td) / "sil.wav"
+            _make_wav(p_sil, np.zeros_like(t), sr=sr)
+            res_sil = vd.analyze_audio_wav(p_sil, backend="test", max_time=dur)
+            self.assertFalse(res_sil.has_audio)
+
+    def test_hybrid_affine_stabilization(self):
+        scene = _make_textured_scene(320, 200, seed=123)
+        ref = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        mat = cv2.getRotationMatrix2D((160.0, 100.0), 5.5, 1.06)
+        mat[0, 2] += 6.0
+        mat[1, 2] -= 4.0
+        src = cv2.warpAffine(ref, mat, (320, 200), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+        trans_only = vd.align_gray_subpixel(src, ref, allow_affine=False)
+        hybrid, mask = vd._align_gray_with_mask(src, ref, allow_affine=True)
+        self.assertIsNotNone(mask, "旋转+缩放图像应触发仿射防抖分支")
+
+        err_trans = float(np.mean(cv2.absdiff(trans_only[28:172, 36:284], ref[28:172, 36:284])))
+        err_hyb = float(np.mean(cv2.absdiff(hybrid[28:172, 36:284], ref[28:172, 36:284])))
+        self.assertLess(err_hyb, err_trans * 0.45, f"仿射残差应远小于纯平移: {err_hyb:.2f} vs {err_trans:.2f}")
+
+    def test_sidecar_subtitles_with_brackets(self):
+        with tempfile.TemporaryDirectory(prefix="vd_side_") as td:
+            vp = Path(td) / "[B站]测试视频[1080p].mp4"
+            vp.write_bytes(b"")
+            sp = Path(td) / "[B站]测试视频[1080p].zh.srt"
+            sp.write_text("1\n00:00:00,200 --> 00:00:02,000\n方括号文件名外挂字幕\n", encoding="utf-8")
+            cues, src = vd.try_sidecar_subtitles(vp)
+            self.assertEqual(len(cues), 1)
+            self.assertEqual(cues[0].text, "方括号文件名外挂字幕")
+            self.assertIn(sp.name, src)
+
+    def test_prepare_subtitle_variants_yellow_stroked(self):
+        img = Image.new("RGB", (480, 96), (60, 85, 110))
+        draw = ImageDraw.Draw(img)
+        font = _load_font(34)
+        draw.text((40, 24), "黄色描边字幕测试", font=font, fill=(255, 228, 30), stroke_width=3, stroke_fill=(12, 12, 12))
+        bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+        variants = vd.prepare_subtitle_variants([bgr])
+        self.assertEqual(len(variants), 2, "亮黄字黑描边应生成柔和反色增强变体")
+
+    def test_workspace_and_skill_script_in_sync(self):
+        self.assertTrue(SKILL_SCRIPT_PATH.exists(), f"全局 Skill 脚本不存在: {SKILL_SCRIPT_PATH}")
+        h1 = hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()
+        h2 = hashlib.sha256(SKILL_SCRIPT_PATH.read_bytes()).hexdigest()
+        self.assertEqual(h1, h2, "工作区脚本与全局 Skill 内置脚本 SHA256 不一致！")
+
+    def test_adaptive_max_images(self):
+        short_p = vd.PRESETS["short"]
+        # 普通短视频保持 6 张
+        self.assertEqual(vd.compute_adaptive_max_images(short_p, 12.0, 2, 0), 6)
+        # 40s + 25 硬切快剪自动扩容到 9 张
+        self.assertEqual(vd.compute_adaptive_max_images(short_p, 40.5, 25, 0), 9)
+        # 90s + 30 硬切封顶 10 张
+        self.assertEqual(vd.compute_adaptive_max_images(short_p, 90.0, 30, 0), 10)
+
+    def test_load_wav_mono_float32_16k(self):
+        with tempfile.TemporaryDirectory(prefix="vd_wav_") as td:
+            td_p = Path(td)
+            # 16kHz 单声道 WAV
+            w1 = td_p / "mono16k.wav"
+            t1 = np.arange(8000, dtype=np.float32) / 16000.0
+            pcm1 = (np.sin(2 * np.pi * 440.0 * t1) * 16384.0).astype("<i2")
+            with wave.open(str(w1), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(pcm1.tobytes())
+            arr1 = vd._load_wav_mono_float32_16k(w1)
+            self.assertIsNotNone(arr1)
+            self.assertEqual(arr1.dtype, np.float32)
+            self.assertEqual(len(arr1), 8000)
+            self.assertAlmostEqual(float(np.max(np.abs(arr1))), 0.5, places=2)
+
+            # 32kHz 立体声 WAV -> 16kHz 单声道
+            w2 = td_p / "stereo32k.wav"
+            ch_l = np.full(16000, 16384, dtype="<i2")
+            ch_r = np.zeros(16000, dtype="<i2")
+            interleaved = np.column_stack([ch_l, ch_r]).reshape(-1)
+            with wave.open(str(w2), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(32000)
+                wf.writeframes(interleaved.tobytes())
+            arr2 = vd._load_wav_mono_float32_16k(w2)
+            self.assertIsNotNone(arr2)
+            self.assertEqual(len(arr2), 8000)
+            self.assertAlmostEqual(float(np.mean(arr2)), 0.25, places=2)
+
+    def test_pyav_and_ffmpeg_audio_duration_match(self):
+        import importlib.util
+        import unittest.mock as mock
+
+        ffmpeg = vd.find_cli_binary("ffmpeg")
+        if not ffmpeg or not importlib.util.find_spec("av"):
+            self.skipTest("需要同时安装 ffmpeg 与 PyAV")
+        with tempfile.TemporaryDirectory(prefix="vd_aud_") as td:
+            td_p = Path(td)
+            mp4 = td_p / "tone.mp4"
+            subprocess.run(
+                [
+                    ffmpeg, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x120:d=1.6:r=20",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1.6",
+                    "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(mp4),
+                ],
+                check=True, capture_output=True, timeout=30,
+            )
+            wav_ff = td_p / "ff.wav"
+            wav_av = td_p / "av.wav"
+            ok_ff, bk_ff = vd.extract_audio_wav(mp4, wav_ff, td_p)
+            self.assertTrue(ok_ff)
+            self.assertEqual(bk_ff, "ffmpeg")
+            with mock.patch.object(vd, "find_cli_binary", return_value=None):
+                ok_av, bk_av = vd.extract_audio_wav(mp4, wav_av, td_p)
+            self.assertTrue(ok_av)
+            self.assertEqual(bk_av, "PyAV")
+            with wave.open(str(wav_ff), "rb") as wf1, wave.open(str(wav_av), "rb") as wf2:
+                dur_ff = wf1.getnframes() / wf1.getframerate()
+                dur_av = wf2.getnframes() / wf2.getframerate()
+            self.assertAlmostEqual(dur_ff, dur_av, delta=0.12, msg=f"ffmpeg={dur_ff:.3f}s vs PyAV={dur_av:.3f}s")
+
+    def test_parse_timecode(self):
+        self.assertAlmostEqual(vd.parse_timecode("45.5"), 45.5)
+        self.assertAlmostEqual(vd.parse_timecode("01:30"), 90.0)
+        self.assertAlmostEqual(vd.parse_timecode("1:02:05.5"), 3725.5)
+        self.assertAlmostEqual(vd.parse_timecode(12), 12.0)
+        for bad in ("", "-5", "1:2:3:4", "abc", "01:-10"):
+            with self.assertRaises(ValueError):
+                vd.parse_timecode(bad)
+
+    def test_dynamic_smooth_curves(self):
+        short_p = vd.PRESETS["short"]
+        # <=45s 保持基准 12 FPS
+        self.assertEqual(vd.compute_dynamic_sample_fps(12.0, short_p), 12.0)
+        self.assertEqual(vd.compute_dynamic_sample_fps(45.0, short_p), 12.0)
+        # 随有效时长平滑单调衰减，无硬阈值断崖
+        fps_vals = [vd.compute_dynamic_sample_fps(d, short_p) for d in (45, 90, 180, 450, 900, 1800, 3600, 7200)]
+        for a, b in zip(fps_vals, fps_vals[1:]):
+            self.assertGreaterEqual(a, b, f"采样帧率应单调不增: {fps_vals}")
+        self.assertGreater(fps_vals[-1], 0.3)
+        self.assertLess(fps_vals[-1], 0.7)
+        # 显式 --sample-fps 优先
+        self.assertEqual(vd.compute_dynamic_sample_fps(3600.0, short_p, explicit_fps=5.5), 5.5)
+
+        # OCR 窗口与章节数平滑递增
+        ocr_w = [vd.compute_dynamic_ocr_max_windows(d) for d in (15, 60, 300, 1800, 7200)]
+        self.assertTrue(all(a <= b for a, b in zip(ocr_w, ocr_w[1:])))
+        self.assertGreater(ocr_w[-1], 100)
+        ch_n = [vd.compute_dynamic_chapter_count(d) for d in (120, 600, 1800, 7200)]
+        self.assertTrue(all(a <= b for a, b in zip(ch_n, ch_n[1:])))
+        self.assertGreaterEqual(ch_n[0], 4)
+        self.assertLessEqual(ch_n[-1], 24)
+
+        # 平滑模式决策：高密 7 分钟走 index，低密 7 分钟走 digest，--range 始终 digest
+        self.assertEqual(vd.resolve_effective_mode("auto", 420.0, 55, 70, "vlog", False), "index")
+        self.assertEqual(vd.resolve_effective_mode("auto", 420.0, 5, 10, "vlog", False), "digest")
+        self.assertEqual(vd.resolve_effective_mode("auto", 1800.0, 80, 120, "long", True), "digest")
+        self.assertEqual(vd.resolve_effective_mode("auto", 1800.0, 20, 40, "slides", False), "digest")
+
+    def test_suppress_static_edge_tokens(self):
+        # 模拟右边缘常驻水印（含 OCR 轻微误识变体）+ 居中正常变化字幕 + 偶发动态边缘词
+        windows = [
+            [("这个叫飓风相机", 0.45), ("并营号:", 0.88)],
+            [("正式售价定为20元", 0.48), ("并营导:", 0.89)],
+            [("非常大的一个权益", 0.46), ("并营号", 0.87)],
+            [("不需要专业调色软件", 0.50), ("并营号;", 0.88)],
+            [("偶发飘过贴纸", 0.86), ("快速导出实况图", 0.49), ("并营号:", 0.90)],
+            [("收获电影感瞬间", 0.47), ("并营号:", 0.88)],
+        ]
+        cleaned = vd.suppress_static_edge_tokens(windows)
+        joined = [" ".join(x) for x in cleaned]
+        for j in joined:
+            self.assertNotIn("并营", j, f"高频常驻边缘水印应被剔除: {joined}")
+        self.assertIn("这个叫飓风相机", joined[0])
+        self.assertIn("快速导出实况图", joined[4])
+        self.assertIn("偶发飘过贴纸", joined[4], "低频动态边缘词不应被误删")
+
+    def test_should_augment_ocr_with_asr(self):
+        aud_talk = vd.AudioAnalysis(has_audio=True, active_ratio=0.82)
+        aud_quiet = vd.AudioAnalysis(has_audio=True, active_ratio=0.18)
+        sparse_cues = [vd.SubtitleCue(0.2, 1.0, "第一句"), vd.SubtitleCue(20.0, 21.0, "第二句")]
+        dense_cues = [vd.SubtitleCue(i * 2.0, i * 2.0 + 1.8, "这是一段完整的测试字幕内容") for i in range(18)]
+        self.assertTrue(vd.should_augment_ocr_with_asr([], aud_quiet, 10.0))
+        self.assertTrue(vd.should_augment_ocr_with_asr(sparse_cues, aud_talk, 40.0))
+        self.assertFalse(vd.should_augment_ocr_with_asr(dense_cues, aud_talk, 40.0))
+        self.assertFalse(vd.should_augment_ocr_with_asr(sparse_cues, aud_quiet, 40.0))
+
+    def test_prepare_subtitle_variants_white_bg_stroked(self):
+        img = Image.new("RGB", (480, 96), (248, 248, 248))
+        draw = ImageDraw.Draw(img)
+        font = _load_font(32)
+        draw.text((36, 26), "纯白底细黑描边字幕", font=font, fill=(255, 255, 255), stroke_width=2, stroke_fill=(15, 15, 15))
+        bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+        variants = vd.prepare_subtitle_variants([bgr])
+        self.assertGreaterEqual(len(variants), 2, "纯白底细描边字幕应生成专用描边增强变体")
+
+    def test_center_biased_motion_contour_box(self):
+        cmap = np.zeros((160, 260), dtype=np.uint8)
+        # 边缘与中心放置等面积方块，中心偏置应优先选中心方块
+        cmap[4:28, 4:28] = 200
+        cmap[68:92, 118:142] = 200
+        box, _ = vd._pick_motion_contour_box(cmap, 260, 160, min_contour_px=100.0)
+        self.assertIsNotNone(box)
+        cx = box[0] + 0.5 * box[2]
+        cy = box[1] + 0.5 * box[3]
+        self.assertTrue(0.35 <= cx <= 0.65 and 0.35 <= cy <= 0.65, f"应优先选中居中目标，实际中心=({cx:.2f},{cy:.2f})")
+
+
+class TestVideoDigestE2E(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp_root = Path(tempfile.mkdtemp(prefix="vd_e2e_"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp_root, ignore_errors=True)
+
+    def test_demo_short_vertical_with_query(self):
+        demo = PROJECT_DIR / "demo_short_vertical.mp4"
+        if not demo.exists():
+            self.skipTest("demo_short_vertical.mp4 不存在")
+        out_dir = self.tmp_root / "short_q"
+        res = vd.process_video(demo, out_dir, preset_name="auto", query="防伪细节和喷头水雾", enable_audio=False)
+        self.assertEqual(res["preset"], "short")
+        self.assertTrue(res["is_vertical"])
+        self.assertGreaterEqual(res["images_count"], 3)
+        self.assertGreaterEqual(res["dedup_revisits_skipped"], 1)
+        self.assertIn("防晒", res["top_title"])
+        self.assertGreaterEqual(res["subtitles_count"], 3)
+        self.assertIn("防伪细节", res["query_terms"])
+        self.assertIn("喷头水雾", res["query_terms"])
+        self.assertGreater(res["estimated_frame_reduction_pct"], 80.0)
+        self.assertTrue(Path(res["diagnostic_plot"]).exists())
+        md = Path(res["prompt_markdown"]).read_text(encoding="utf-8")
+        self.assertIn("🎯", md)
+
+    def test_demo_vlog_no_false_outro(self):
+        demo = PROJECT_DIR / "demo_vlog.mp4"
+        if not demo.exists():
+            self.skipTest("demo_vlog.mp4 不存在")
+        out_dir = self.tmp_root / "vlog_demo"
+        res = vd.process_video(demo, out_dir, preset_name="vlog", enable_audio=False)
+        self.assertEqual(res["preset"], "vlog")
+        self.assertIsNone(res["outro_trimmed_at_sec"], "深绿黑板隐藏菜单结尾不应被误裁")
+        self.assertGreater(res["blur_frames_skipped"], 0)
+        self.assertGreaterEqual(res["subtitles_count"], 2)
+        self.assertTrue(any("_grid" in fn for fn in res["images"]), f"应检出橘猫跳跃拼图: {res['images']}")
+
+    def test_rotation_zoom_camera_no_false_burst(self):
+        w, h, fps, dur = 480, 270, 20, 5.5
+        base = _make_textured_scene(w + 80, h + 60, bg_rgb=(195, 190, 180), seed=99)
+        cx, cy = (w + 80) / 2.0, (h + 60) / 2.0
+        frames = []
+        for i in range(int(fps * dur)):
+            t = i / fps
+            angle = 4.2 * math.sin(t * 2.1)
+            scale = 1.0 + 0.045 * math.sin(t * 1.7)
+            mat = cv2.getRotationMatrix2D((cx, cy), angle, scale)
+            mat[0, 2] += 5.0 * math.cos(t * 1.9)
+            mat[1, 2] += 3.5 * math.sin(t * 2.3)
+            warped = cv2.warpAffine(base, mat, (w + 80, h + 60), borderMode=cv2.BORDER_REPLICATE)
+            frames.append(warped[30:30 + h, 40:40 + w])
+        vp = self.tmp_root / "rot_zoom.mp4"
+        _write_video(vp, frames, fps=fps)
+
+        res = vd.process_video(vp, self.tmp_root / "out_rot", preset_name="vlog", subtitle_mode="none", enable_audio=False)
+        grids = [fn for fn in res["images"] if "_grid" in fn]
+        self.assertEqual(len(grids), 0, f"纯旋转/缩放运镜的静态场景不应误报动作拼图: {grids}")
+
+    def test_soft_transitions_and_fade_outro(self):
+        w, h, fps, dur = 480, 270, 20, 10.0
+        s1 = _make_textured_scene(w, h, bg_rgb=(220, 150, 90), seed=1)
+        s2 = _make_textured_scene(w, h, bg_rgb=(65, 120, 210), seed=2)
+        s3 = _make_textured_scene(w, h, bg_rgb=(85, 180, 110), seed=3)
+        black = np.full((h, w, 3), 8, dtype=np.uint8)
+        frames = []
+        for i in range(int(fps * dur)):
+            t = i / fps
+            if t < 2.6:
+                f = s1
+            elif t < 3.6:
+                # 交叉溶解 1.0s
+                alpha = (t - 2.6) / 1.0
+                f = cv2.addWeighted(s1, 1.0 - alpha, s2, alpha, 0)
+            elif t < 5.6:
+                f = s2
+            elif t < 6.0:
+                # 淡出到黑
+                alpha = (t - 5.6) / 0.4
+                f = cv2.addWeighted(s2, 1.0 - alpha, black, alpha, 0)
+            elif t < 6.3:
+                f = black
+            elif t < 6.7:
+                # 从黑淡入
+                alpha = (t - 6.3) / 0.4
+                f = cv2.addWeighted(black, 1.0 - alpha, s3, alpha, 0)
+            elif t < 8.0:
+                f = s3
+            elif t < 8.6:
+                # 淡出黑屏片尾
+                alpha = (t - 8.0) / 0.6
+                f = cv2.addWeighted(s3, 1.0 - alpha, black, alpha, 0)
+            else:
+                f = black
+            frames.append(f)
+        vp = self.tmp_root / "soft_fade.mp4"
+        _write_video(vp, frames, fps=fps)
+
+        res = vd.process_video(vp, self.tmp_root / "out_soft", preset_name="short", subtitle_mode="none", enable_audio=False)
+        self.assertIsNotNone(res["outro_trimmed_at_sec"], "应自动裁掉淡出黑屏静态片尾")
+        self.assertGreaterEqual(res["outro_trimmed_at_sec"], 7.6)
+        self.assertLessEqual(res["outro_trimmed_at_sec"], 9.2)
+        self.assertGreaterEqual(res["soft_cuts_count"], 1, "应检出至少 1 处渐变/淡入淡出软转场")
+        self.assertGreaterEqual(res["images_count"], 3, f"三个不同渐变场景应各出定场帧: {res['images']}")
+
+        res_keep = vd.process_video(
+            vp, self.tmp_root / "out_soft_keep", preset_name="short", subtitle_mode="none", enable_audio=False, keep_outro=True
+        )
+        self.assertIsNone(res_keep["outro_trimmed_at_sec"])
+
+    def test_night_dark_video_not_trimmed(self):
+        w, h, fps, dur = 480, 270, 20, 7.0
+        n1 = np.full((h, w, 3), (20, 14, 12), dtype=np.uint8)
+        cv2.circle(n1, (140, 120), 22, (110, 210, 255), -1)
+        cv2.rectangle(n1, (260, 90), (340, 170), (200, 140, 70), -1)
+        n2 = np.full((h, w, 3), (12, 22, 18), dtype=np.uint8)
+        cv2.circle(n2, (330, 130), 25, (255, 190, 110), -1)
+        cv2.rectangle(n2, (90, 100), (170, 165), (90, 210, 140), -1)
+        frames = [n1 if i / fps < 4.5 else n2 for i in range(int(fps * dur))]
+        vp = self.tmp_root / "night_scene.mp4"
+        _write_video(vp, frames, fps=fps)
+
+        res = vd.process_video(vp, self.tmp_root / "out_night", preset_name="short", subtitle_mode="none", enable_audio=False)
+        self.assertIsNone(res["outro_trimmed_at_sec"], "夜景暗色主体视频不应被误裁片尾")
+
+    def test_yellow_stroked_hard_subs(self):
+        if os.name != "nt":
+            self.skipTest("仅在 Windows 上验证原生 OCR")
+        w, h, fps, dur = 640, 360, 20, 6.0
+        font = _load_font(28)
+        frames = []
+        for i in range(int(fps * dur)):
+            t = i / fps
+            img = Image.new("RGB", (w, h), (55, 78, 102))
+            draw = ImageDraw.Draw(img)
+            sx = int((t * 110) % (w + 80)) - 40
+            draw.rectangle((sx, 240, sx + 40, 340), fill=(92, 120, 148))
+            txt = ""
+            if 0.3 <= t < 2.6:
+                txt = "今天测评一款黄色字幕效果"
+            elif 3.0 <= t < 5.6:
+                txt = "最后记住关注不迷路"
+            if txt:
+                bb = draw.textbbox((0, 0), txt, font=font, stroke_width=3)
+                tx = (w - (bb[2] - bb[0])) // 2
+                draw.text((tx, int(h * 0.78) - bb[1]), txt, font=font, fill=(255, 225, 25), stroke_width=3, stroke_fill=(10, 10, 10))
+            frames.append(cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR))
+        vp = self.tmp_root / "yellow_sub.mp4"
+        _write_video(vp, frames, fps=fps)
+
+        res = vd.process_video(vp, self.tmp_root / "out_ysub", preset_name="short", enable_audio=False)
+        self.assertGreaterEqual(res["subtitles_count"], 2, f"应识别到两条黄色描边硬字幕: {res}")
+
+    def test_horizontal_bottom_edge_subtitles_in_fast_cuts(self):
+        if os.name != "nt":
+            self.skipTest("仅在 Windows 上验证原生 OCR")
+        w, h, fps, dur = 640, 360, 20, 6.0
+        font = _load_font(22)
+        bgs = [(45, 65, 85), (160, 110, 75), (70, 125, 90), (225, 225, 225)]
+        subs = ["这个叫飓风相机", "正式售价二十元", "快速导出实况图", "色彩管线不一样"]
+        frames = []
+        for i in range(int(fps * dur)):
+            t = i / fps
+            seg = min(3, int(t // 1.5))
+            img = Image.new("RGB", (w, h), bgs[seg])
+            draw = ImageDraw.Draw(img)
+            # 贴底 90%~98% 单行白字黑描边字幕（模拟横屏快剪宣传片）
+            txt = subs[seg]
+            bb = draw.textbbox((0, 0), txt, font=font, stroke_width=2)
+            tx = (w - (bb[2] - bb[0])) // 2
+            draw.text((tx, int(h * 0.91) - bb[1]), txt, font=font, fill=(255, 255, 255), stroke_width=2, stroke_fill=(12, 12, 12))
+            frames.append(cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR))
+        vp = self.tmp_root / "horiz_bot_sub.mp4"
+        _write_video(vp, frames, fps=fps)
+
+        res = vd.process_video(vp, self.tmp_root / "out_hbs", preset_name="auto", enable_audio=False)
+        self.assertGreaterEqual(res["subtitle_band"][1], 0.98, f"横屏贴底字幕带应覆盖到底部: {res['subtitle_band']}")
+        self.assertGreaterEqual(res["subtitles_count"], 3, f"应抓到 >=3 条贴底硬字幕: {res}")
+
+    def test_solid_black_cards_different_text_not_deduped(self):
+        w, h, fps = 480, 270, 20
+        font = _load_font(48)
+
+        def make_card(label: str) -> np.ndarray:
+            img = Image.new("RGB", (w, h), (8, 8, 8))
+            draw = ImageDraw.Draw(img)
+            draw.text((60, 100), label, font=font, fill=(255, 255, 255))
+            return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+
+        c1 = make_card("¥20 买断")
+        mid = _make_textured_scene(w, h, bg_rgb=(180, 140, 100), seed=19)
+        c2 = make_card("¥99 包年")
+        frames = [c1] * 36 + [mid] * 36 + [c2] * 36
+        vp = self.tmp_root / "two_black_cards.mp4"
+        _write_video(vp, frames, fps=fps)
+
+        res = vd.process_video(
+            vp, self.tmp_root / "out_cards", preset_name="short", subtitle_mode="none", enable_audio=False, keep_outro=True
+        )
+        self.assertEqual(res["dedup_revisits_skipped"], 0, "文字不同的两张黑底价格卡不应被误去重")
+        self.assertGreaterEqual(res["images_count"], 3)
+
+    def test_static_and_tiny_video(self):
+        card = _make_textured_scene(320, 240, seed=55)
+        vp_static = self.tmp_root / "static.mp4"
+        _write_video(vp_static, [card] * 80, fps=20.0)
+        r1 = vd.process_video(vp_static, self.tmp_root / "out_static", subtitle_mode="none", enable_audio=False)
+        self.assertEqual(r1["images_count"], 1)
+        self.assertTrue(r1["images"][0].startswith("01_keyframe_"))
+
+        vp_tiny = self.tmp_root / "tiny.mp4"
+        _write_video(vp_tiny, [card] * 12, fps=20.0)
+        r2 = vd.process_video(vp_tiny, self.tmp_root / "out_tiny", subtitle_mode="none", enable_audio=False)
+        self.assertGreaterEqual(r2["images_count"], 1)
+
+    def test_unicode_path_and_sidecar_sub(self):
+        card = _make_textured_scene(360, 240, seed=77)
+        vp = self.tmp_root / "测试_中文路径[1080p].mp4"
+        _write_video(vp, [card] * 60, fps=20.0)
+        sp = self.tmp_root / "测试_中文路径[1080p].zh.srt"
+        sp.write_text("1\n00:00:00,200 --> 00:00:02,500\n重点测试中文路径外挂字幕\n", encoding="utf-8")
+
+        res = vd.process_video(vp, self.tmp_root / "输出_中文目录", enable_audio=False)
+        self.assertEqual(res["subtitles_count"], 1)
+        self.assertIn("外挂字幕", res["subtitle_source"])
+        self.assertTrue(Path(res["image_paths"][0]).exists())
+
+    def test_zoom_edge_cases(self):
+        card = _make_textured_scene(360, 240, seed=11)
+        vp = self.tmp_root / "zoom_src.mp4"
+        _write_video(vp, [card] * 100, fps=20.0)  # 5.0s
+
+        # 反序区间 + --zoom-raw
+        z_rev = vd.export_zoom_clip(vp, self.tmp_root / "z_out", 3.5, 1.5, num_frames=4, save_raw_frames=True)
+        self.assertEqual(z_rev["range_sec"], [1.5, 3.5])
+        self.assertEqual(z_rev["frames_count"], 4)
+        self.assertEqual(len(z_rev["files"]), 5)  # 4 raw + 1 grid
+
+        # 越界区间 + 单帧
+        z_oob = vd.export_zoom_clip(vp, self.tmp_root / "z_out2", 99.0, 120.0, num_frames=1)
+        self.assertEqual(z_oob["frames_count"], 1)
+        self.assertTrue(Path(z_oob["files"][0]).exists())
+
+    def test_cli_batch_collision_and_fault_tolerance(self):
+        bdir = self.tmp_root / "batch_in"
+        bdir.mkdir(exist_ok=True)
+        card = _make_textured_scene(320, 240, seed=88)
+        _write_video(bdir / "same.mp4", [card] * 40, fps=20.0, fourcc="mp4v")
+        _write_video(bdir / "same.avi", [card] * 40, fps=20.0, fourcc="MJPG")
+        (bdir / "broken.mp4").write_bytes(b"not-a-valid-mp4-file")
+
+        bout = self.tmp_root / "batch_out"
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(bdir), "-o", str(bout), "--subtitle-mode", "none", "--no-audio", "--json"],
+            capture_output=True, text=True, encoding="utf-8", timeout=90, check=True,
+        )
+        data = json.loads(proc.stdout)
+        self.assertEqual(len(data), 3)
+        by_name = {Path(item["video"]).name: item for item in data}
+        self.assertEqual(by_name["broken.mp4"]["status"], "error")
+        self.assertEqual(by_name["same.mp4"]["status"], "ok")
+        self.assertEqual(by_name["same.avi"]["status"], "ok")
+        self.assertNotEqual(by_name["same.mp4"]["output_dir"], by_name["same.avi"]["output_dir"])
+        self.assertTrue((bout / "same_mp4" / "manifest.json").exists())
+        self.assertTrue((bout / "same_avi" / "manifest.json").exists())
+        self.assertTrue((bout / "batch_index.md").exists())
+        self.assertTrue((bout / "batch_manifest.json").exists())
+
+    def test_cli_check_env_and_invalid_args(self):
+        p_env = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--check-env", "--json"],
+            capture_output=True, text=True, encoding="utf-8", timeout=20, check=True,
+        )
+        env = json.loads(p_env.stdout)
+        self.assertTrue(env["core"]["opencv"])
+        self.assertIn("optional_enhancers", env)
+
+        p_bad1 = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "dummy.mp4", "--subtitle-band", "0.9,0.2"],
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertNotEqual(p_bad1.returncode, 0)
+
+        p_bad2 = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "dummy.mp4", "--max-images", "0"],
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertNotEqual(p_bad2.returncode, 0)
+
+        p_bad3 = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "dummy.mp4", "--range", "00:10", "00:05"],
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertNotEqual(p_bad3.returncode, 0)
+
+    def test_streaming_scan_mode_low_memory(self):
+        w, h, fps = 320, 180, 15
+        s1 = _make_textured_scene(w, h, bg_rgb=(210, 120, 80), seed=10)
+        s2 = _make_textured_scene(w, h, bg_rgb=(70, 140, 210), seed=20)
+        s3 = _make_textured_scene(w, h, bg_rgb=(80, 190, 110), seed=30)
+        vp = self.tmp_root / "stream_test.mp4"
+        _write_video(vp, [s1] * 30 + [s2] * 30 + [s3] * 30, fps=fps)  # 6s, 90 frames
+        preset = dataclasses.replace(vd.PRESETS["short"], sample_fps=10.0)
+        metrics, vinfo, _, _ = vd.scan_video_dynamics(vp, preset=preset, stream_threshold=20)
+        self.assertTrue(vinfo["streaming_scan"], "超过 stream_threshold 应自动切入流式低内存路径")
+        self.assertTrue(all(m.small_gray is None and m.sub_edge_map is None for m in metrics))
+        self.assertTrue(all(m.thumb_gray is not None for m in metrics))
+        self.assertGreaterEqual(vinfo["hard_cuts_count"], 2)
+
+    def test_slides_preset_same_template_pages(self):
+        w, h, fps = 480, 270, 10
+        font = _load_font(42)
+        pages = []
+        for title, body in [
+            ("第 1 页：架构概览", "核心流程 A -> B -> C"),
+            ("第 2 页：性能数据", "内存下降 98.5%"),
+            ("第 3 页：GPU 加速", "RTX 5070 Ti CUDA"),
+            ("第 4 页：总结规划", "三层按需下钻闭环"),
+        ]:
+            img = Image.new("RGB", (w, h), (245, 247, 250))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((0, 0, w, 46), fill=(30, 64, 140))
+            draw.text((26, 78), title, font=font, fill=(15, 23, 42))
+            draw.text((26, 152), body, font=font, fill=(51, 65, 85))
+            pages.append(cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR))
+        frames = [p for p in pages for _ in range(25)]  # 4 pages × 2.5s = 10s
+        vp = self.tmp_root / "slides_demo.mp4"
+        _write_video(vp, frames, fps=fps)
+        res = vd.process_video(vp, self.tmp_root / "out_slides", preset_name="slides", subtitle_mode="none", enable_audio=False)
+        self.assertEqual(res["preset"], "slides")
+        self.assertFalse(any("_grid" in fn for fn in res["images"]), "slides 预设不应生成动作拼图")
+        self.assertGreaterEqual(res["images_count"], 4, f"同模板 4 页不同文字 PPT 应全部保留: {res['images']}")
+
+    def test_index_mode_and_range_drilldown(self):
+        w, h, fps = 320, 180, 10
+        scenes = [
+            _make_textured_scene(w, h, bg_rgb=(210, 90, 90), seed=101),
+            _make_textured_scene(w, h, bg_rgb=(90, 190, 90), seed=102),
+            _make_textured_scene(w, h, bg_rgb=(90, 110, 210), seed=103),
+            _make_textured_scene(w, h, bg_rgb=(200, 180, 70), seed=104),
+        ]
+        frames = [s for s in scenes for _ in range(30)]  # 12s
+        vp = self.tmp_root / "chap_demo.mp4"
+        _write_video(vp, frames, fps=fps)
+        srt = self.tmp_root / "chap_demo.srt"
+        srt.write_text(
+            "1\n00:00:00,200 --> 00:00:02,500\n第一章开场介绍\n\n"
+            "2\n00:00:03,200 --> 00:00:05,500\n第二章核心原理重点\n\n"
+            "3\n00:00:06,200 --> 00:00:08,500\n第三章实操演示\n\n"
+            "4\n00:00:09,200 --> 00:00:11,500\n第四章总结回顾\n",
+            encoding="utf-8",
+        )
+        # 1) --mode index
+        r_idx = vd.process_video(vp, self.tmp_root / "out_idx", mode="index", enable_audio=False, query="核心原理")
+        self.assertEqual(r_idx["mode"], "index")
+        self.assertGreaterEqual(r_idx["chapters_count"], 2)
+        self.assertTrue(Path(r_idx["chapters_json"]).exists())
+        self.assertTrue(Path(r_idx["overview_markdown"]).exists())
+        self.assertTrue(len(r_idx["contact_sheets"]) >= 1)
+        self.assertTrue(Path(r_idx["contact_sheet_paths"][0]).exists())
+        ov_txt = Path(r_idx["overview_markdown"]).read_text(encoding="utf-8")
+        self.assertIn("--range", ov_txt)
+        self.assertIn("🎯", ov_txt)
+
+        # 2) --range 3.0~6.0 局部精读下钻（CLI 测试 MM:SS 格式）
+        out_rng = self.tmp_root / "out_rng"
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(vp), "-o", str(out_rng), "--range", "00:03", "00:06", "--mode", "digest", "--no-audio", "--json"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60, check=True,
+        )
+        r_rng = json.loads(proc.stdout)
+        self.assertEqual(r_rng["mode"], "digest")
+        self.assertEqual(r_rng["range_sec"], [3.0, 6.0])
+        self.assertEqual(r_rng["subtitles_count"], 1, f"局部下钻应仅保留区间内字幕: {r_rng}")
+        self.assertIn("00m03s", r_rng["images"][0])
+
+    def test_fast_cut_contact_sheet(self):
+        w, h, fps = 320, 180, 10
+        rng_colors = [
+            (220, 60, 60), (60, 210, 60), (60, 80, 220), (220, 200, 50),
+            (200, 60, 210), (50, 200, 210), (230, 130, 50), (130, 70, 210),
+        ]
+        frames = []
+        for seg in range(18):  # 17 硬切
+            col = rng_colors[seg % len(rng_colors)]
+            sc = _make_textured_scene(w, h, bg_rgb=col, seed=200 + seg)
+            frames.extend([sc] * 6)  # 0.6s/镜头, 总 10.8s
+        vp = self.tmp_root / "fast_cut.mp4"
+        _write_video(vp, frames, fps=fps)
+        r_on = vd.process_video(vp, self.tmp_root / "out_fc_on", subtitle_mode="none", enable_audio=False, keep_outro=True)
+        self.assertGreaterEqual(r_on["hard_cuts_count"], 14)
+        self.assertEqual(r_on["contact_sheets"], ["00_contact_sheet.jpg"])
+        self.assertTrue(Path(r_on["contact_sheet_paths"][0]).exists())
+        r_off = vd.process_video(
+            vp, self.tmp_root / "out_fc_off", subtitle_mode="none", enable_audio=False, keep_outro=True, enable_contact_sheet=False
+        )
+        self.assertEqual(r_off["contact_sheets"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
