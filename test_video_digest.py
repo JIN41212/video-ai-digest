@@ -1011,6 +1011,182 @@ class TestVideoDigestE2E(unittest.TestCase):
         self.assertLess(len(md_fold), len(md_full) * 0.65)
         self.assertIn("第179条测试字幕内容", md_full)
 
+    def test_v50_single_file_bundle_matches_vd_core(self):
+        import build_single_file as bsf  # type: ignore
+        expected = bsf.assemble_bundle(bsf.CORE_DIR).encode("utf-8")
+        actual = bsf.OUT_FILE.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(actual, expected, "video_digest.py 与 src/vd_core/ 不同步，请运行 python build_single_file.py --sync-skill")
+
+    def test_v50_gb2312_pinyin_and_phonetic_skeleton(self):
+        # 核心同音/近音 ASR 混淆对必须拥有极高声韵相似度
+        self.assertEqual(vd.text_to_phonetic_skeletons("赤身"), vd.text_to_phonetic_skeletons("刺身"))
+        self.assertEqual(vd.text_to_phonetic_skeletons("大连"), vd.text_to_phonetic_skeletons("大脸"))
+        self.assertEqual(vd.text_to_phonetic_skeletons("真鲍"), vd.text_to_phonetic_skeletons("蒸饱"))
+        self.assertGreaterEqual(vd.phonetic_similarity("真鲍鱼", "蒸饱鱼"), 0.95)
+        self.assertEqual(vd.char_to_pinyin("飓"), "ju")
+        self.assertEqual(vd.char_to_pinyin("蚝"), "hao")
+        self.assertEqual(vd.char_to_pinyin("相"), "xiang")
+        self.assertEqual(vd.char_to_pinyin("机"), "ji")
+        self.assertEqual(vd.char_to_pinyin("威"), "wei")
+        self.assertLess(vd.phonetic_similarity("苹果手机", "火车站台"), 0.45)
+
+    def test_v50_cross_correct_asr_and_dual_track_bm25(self):
+        cues = [
+            vd.SubtitleCue(10.0, 13.0, "今天来到大脸开海第一网", low_conf_words=[("大脸", 11.0, 11.6, 0.42)]),
+            vd.SubtitleCue(28.0, 31.0, "这个金枪鱼刺身非常新鲜"),
+            vd.SubtitleCue(50.0, 53.0, "我们大家一起看看普通风景"),
+        ]
+        vtags = [
+            vd.VisualTag(timestamp=11.5, frame_idx=345, text="大连开海节", conf=0.92, region="top"),
+            vd.VisualTag(timestamp=29.0, frame_idx=870, text="赤身拼盘", conf=0.90, region="middle"),
+            vd.VisualTag(timestamp=72.0, frame_idx=2160, text="8种海鲜大包子 ¥20", conf=0.94, region="middle"),
+        ]
+        fixed, log = vd.cross_correct_asr_with_visual_ocr(cues, visual_tags=vtags)
+        self.assertIn("大连", fixed[0].text)
+        self.assertEqual(fixed[0].raw_text, "今天来到大脸开海第一网")
+        self.assertIn("赤身", fixed[1].text)
+        # 常用安全词不应被误改
+        self.assertEqual(fixed[2].text, "我们大家一起看看普通风景")
+        self.assertGreaterEqual(len(log), 2)
+
+        # 双轨声韵 BM25：搜“刺身”应近音命中纠偏后的“赤身”，搜“海鲜大包子”应命中纯画面花字轨
+        hits_ph = vd.search_dual_track_bm25("刺身", fixed, visual_tags=vtags, window_sec=15.0, stride_sec=7.5)
+        self.assertTrue(hits_ph, "声韵 BM25 应能以“刺身”命中“赤身”窗口")
+        self.assertTrue(hits_ph[0]["start"] <= 30.0 <= hits_ph[0]["end"])
+
+        hits_tag = vd.search_dual_track_bm25("海鲜大包子", fixed, visual_tags=vtags, window_sec=15.0, stride_sec=7.5)
+        self.assertTrue(hits_tag, "双轨 BM25 应能命中“只拍不说”的非底部花字")
+        self.assertTrue(hits_tag[0]["start"] <= 72.0 <= hits_tag[0]["end"])
+        self.assertTrue(vtags[2].query_hits)
+
+    def test_v50_explainable_scorer_weights_mmr_and_quality_picker(self):
+        # 1) 权重解析与无 query 自动归一化
+        w_noq, lbl = vd.parse_score_weights("food", preset_name="vlog", has_query=False)
+        self.assertEqual(lbl, "food")
+        self.assertEqual(w_noq["query"], 0.0)
+        self.assertAlmostEqual(sum(w_noq.values()), 1.0, places=3)
+
+        w_cus, lbl_c = vd.parse_score_weights("motion=0.6,tags=0.4", preset_name="short", has_query=True)
+        self.assertIn("custom", lbl_c)
+        self.assertAlmostEqual(sum(w_cus.values()), 1.0, places=3)
+        self.assertGreater(w_cus["motion"], w_cus["audio"])
+        with self.assertRaises(ValueError):
+            vd.parse_score_weights("bad_dim=0.5")
+        with self.assertRaises(ValueError):
+            vd.parse_score_weights("unknown_preset_xyz")
+
+        # 2) 0~100 透明评分卡拆解一致性
+        sc, bd = vd.score_digest_candidate(
+            weights=w_noq,
+            hist_diff=0.48,
+            shot_dur=3.5,
+            frame_quality=0.85,
+            motion_val=0.12,
+            dwell_val=0.05,
+            burst_energy=0.0,
+            audio_peaks=[vd.AudioPeak(timestamp=2.0, rms=0.8, onset=0.5)],
+            ov_cues=[vd.SubtitleCue(1.0, 3.0, "注意看这个重点细节", is_highlight=True, matched_keywords=["注意看", "重点"])],
+            ov_tags=[vd.VisualTag(2.0, 60, "20元永久使用", conf=0.93)],
+        )
+        self.assertTrue(60.0 <= sc <= 100.0)
+        self.assertAlmostEqual(sum(bd.values()), sc, delta=0.6)
+
+        # 3) MMR 去重选帧：压制视觉几乎相同的次高分候选，优先挑出视觉独特的候选
+        h_a = np.zeros(972, dtype=np.float32)
+        h_a[0] = 1.0
+        h_a_dup = h_a.copy()
+        h_b = np.zeros(972, dtype=np.float32)
+        h_b[50] = 1.0
+        fm_a1 = vd.FrameMetric(0, 1.0, h_a, 0.5, 0.0, 100.0, thumb_gray=np.full((36, 64), 40, dtype=np.uint8))
+        fm_a2 = vd.FrameMetric(300, 10.0, h_a_dup, 0.5, 0.0, 100.0, thumb_gray=np.full((36, 64), 41, dtype=np.uint8))
+        fm_b = vd.FrameMetric(280, 9.5, h_b, 0.5, 0.0, 100.0, thumb_gray=np.full((36, 64), 190, dtype=np.uint8))
+        it_a1 = vd.DigestItem("keyframe", 1.0, 1.0, [0], [1.0], score_100=90.0)
+        it_a2 = vd.DigestItem("keyframe", 10.0, 10.0, [300], [10.0], score_100=85.0)
+        it_b = vd.DigestItem("keyframe", 9.5, 9.5, [280], [9.5], score_100=78.0)
+        picked = vd.select_keyframes_mmr(
+            [(9.0, it_a1, fm_a1), (8.5, it_a2, fm_a2), (7.8, it_b, fm_b)],
+            kf_budget=2, planned_grids=[], grid_metrics=[], t_start_all=0.0, t_end_all=12.0, max_images=2, mmr_lambda=0.55,
+        )
+        picked_ids = {it.frame_indices[0] for it in picked}
+        self.assertEqual(picked_ids, {0, 280}, f"MMR 应选视觉独特帧 280 而非重复帧 300: {picked_ids}")
+
+        # 4) 综合画质挑帧器：锐度接近时优先选正常曝光/构图帧，而非过曝低质帧
+        fm_bad = vd.FrameMetric(1, 0.1, h_a, 0.0, 0.0, 120.0, mean_gray=232.0, std_gray=12.0, quality_score=0.18)
+        fm_good = vd.FrameMetric(2, 0.2, h_a, 0.0, 0.0, 114.0, mean_gray=126.0, std_gray=52.0, quality_score=0.88)
+        best_m, best_q = vd.pick_best_metric([fm_bad, fm_good], quality_weight=0.40)
+        self.assertEqual(best_m.frame_idx, 2)
+        self.assertGreater(best_q, 70.0)
+
+    def test_v50_blur_double_threshold_and_dwell_change(self):
+        # 持续甩头 2.0s（20 帧连续低锐度）导致局部 loc_p75 坍塌时，全局双阈值仍应标为模糊
+        sharp = np.array([220.0] * 18 + [28.0] * 20 + [230.0] * 18, dtype=np.float64)
+        stds = np.full_like(sharp, 45.0)
+        flags, _ = vd._detect_blur_flags(sharp, stds, sample_fps=10.0)
+        self.assertGreaterEqual(int(np.sum(flags[18:38])), 16, f"持续甩头段应被双阈值识别为模糊: {int(np.sum(flags[18:38]))}/20")
+        self.assertEqual(int(np.sum(flags[:12])), 0)
+
+        # 阶跃驻留差分：UI 弹窗在前->当前出现、当前->后保持静止，三帧 minimum=0 但 dwell_change 显著
+        d_prev = np.zeros((100, 160), dtype=np.uint8)
+        d_prev[25:75, 40:120] = 180
+        d_next = np.zeros((100, 160), dtype=np.uint8)
+        m_sc, dw_sc, bbox, _ = vd._compute_motion_and_dwell(d_prev, d_next, 160, 100, min_contour_px=60.0)
+        self.assertGreater(dw_sc, 0.50)
+        self.assertGreater(m_sc, 0.25)
+        self.assertIsNotNone(bbox)
+
+    def test_v50_pyav_and_opencv_decoder_e2e_manifest_fields(self):
+        w, h, fps = 480, 270, 12
+        scenes = [_make_textured_scene(w, h, bg_rgb=(50 + i * 45, 200 - i * 35, 80 + i * 30), seed=900 + i) for i in range(4)]
+        vp = self.tmp_root / "v50_dec.mp4"
+        _write_video(vp, [s for s in scenes for _ in range(18)], fps=fps)  # 6s
+
+        r_auto = vd.process_video(
+            vp, self.tmp_root / "out_v50_auto", preset_name="short", subtitle_mode="none",
+            enable_audio=False, keep_outro=True, weights_spec="food", mmr_lambda=0.65,
+        )
+        self.assertTrue(r_auto["decoder_backend"].startswith(("pyav:", "opencv")))
+        self.assertEqual(r_auto["score_weights_profile"], "food")
+        self.assertEqual(r_auto["mmr_lambda"], 0.65)
+        self.assertTrue(r_auto["items_scores"])
+        self.assertGreater(r_auto["items_scores"][0]["score_100"], 0.0)
+        md_txt = Path(r_auto["prompt_markdown"]).read_text(encoding="utf-8")
+        self.assertIn("分值 `", md_txt)
+
+        r_cv = vd.process_video(
+            vp, self.tmp_root / "out_v50_cv", preset_name="short", subtitle_mode="none",
+            enable_audio=False, keep_outro=True, decoder="opencv",
+        )
+        self.assertEqual(r_cv["decoder_backend"], "opencv")
+
+    def test_v50_visual_tags_filter_bottom_sub_and_static_logo(self):
+        # 模拟 RapidOCR 输出：含底部字幕（应过滤）、6/6 帧右上角静态台标（应抑制）与中部动态花字（应保留）
+        dummy = np.zeros((360, 640, 3), dtype=np.uint8)
+        anchors = [(i * 30, float(i * 5.0), dummy) for i in range(6)]
+        seq_res = []
+        for i in range(6):
+            items = [
+                ([[520, 10], [630, 10], [630, 36], [520, 36]], "频道TV", 0.95),     # 静态角落台标
+                ([[180, 310], [460, 310], [460, 345], [180, 345]], f"底部口播第{i}句", 0.92),  # 底部字幕带
+            ]
+            if i == 2:
+                items.append(([[200, 140], [440, 140], [440, 185], [200, 185]], "海鲜大包子 20元", 0.91))
+            seq_res.append((items, None))
+
+        call_i = {"k": 0}
+        def _fake_engine(_arr):
+            out = seq_res[call_i["k"]]
+            call_i["k"] += 1
+            return out
+
+        from unittest import mock as _mock
+        with _mock.patch.object(vd, "_get_rapidocr_engine", return_value=_fake_engine):
+            with _mock.patch.object(vd.importlib.util, "find_spec", return_value=object()):
+                tags, hws = vd.extract_visual_tags_from_anchors(anchors, sub_band=(0.80, 0.99), max_frames=6)
+        texts = [t.text for t in tags]
+        self.assertEqual(texts, ["海鲜大包子20元"])
+        self.assertEqual(tags[0].region, "middle")
+        self.assertTrue(any("20元" in w or "海鲜大包子" in w for w in hws), f"热词提取异常: {hws}")
+
 
 if __name__ == "__main__":
     unittest.main()
