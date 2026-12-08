@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Video-AI-Digest v4.0: 面向多模态大模型 / AI Agent 的轻量智能视频浓缩、长视频分层索引与字幕提取工具
+Video-AI-Digest v4.2: 面向多模态大模型 / AI Agent 的纯本地确定性视频取证与分层检索引擎
 
 核心特性：
-1. 多场景预设 (--preset auto | short | vlog | long | slides) + 平滑连续动态策略（FPS / Seek / 预算 / 章节 / 音频超时按有效时长平滑自适应，拒绝硬阈值一刀切）
-2. 混合防抖（亚像素平移 + 稀疏光流 RANSAC 相似仿射）+ 中心偏置三帧差分红框 + 统一流式滑窗低内存扫描（长视频内存恒定 < 50MB）
-3. 硬切 + 渐变软转场双通道分镜 + SlowFast 输出（keyframe + 自适应 grid）+ 快剪分镜总览接触表 (Contact Sheet)
-4. GPU 自动加速 (--device auto | cuda | cpu)：自动注册 NVIDIA CUDA/cuDNN 运行时 DLL，faster-whisper 优先 CUDA float16 与本地缓存秒开，异常自动回退 CPU int8
-5. 流式分块音轨分析 + VAD 静音停顿检测 + 四通道字幕提取（外挂 -> 软字幕 -> 硬字幕 OCR + 高频常驻边缘词块抑制 -> OCR/ASR 协同互补）
-6. 长视频三层按需下钻 (--mode index 章节总览 -> --range START END 局部精读 -> --zoom START END 逐帧放大)
-7. 工程与 Agent 友好：单视频 / 目录批量 / URL / --query 定向加权 / --json / --check-env
+1. 多场景预设 (--preset auto | short | vlog | long | slides) + 平滑连续动态策略（FPS / Seek / 预算 / 章节 / 音频超时按有效时长平滑自适应）
+2. 混合防抖（亚像素平移 + 稀疏光流 RANSAC 相似仿射）+ 含亮度 V 通道的分块 HSV 直方图 + 跨镜头局部像素差去重 + 统一流式滑窗低内存扫描
+3. 硬切 + 渐变软转场双通道分镜 + Tile-Aware 视觉编码（严格 math.floor 对齐 768/1536 黄金瓦片边界、支持 --token-budget 背包控制）
+4. GPU 自动加速 (--device auto | cuda | cpu)：faster-whisper 优先 CUDA float16 + 前置 Silero VAD 人声门控 + 关闭 condition_on_previous_text 防滚雪球
+5. 零落盘内存 OCR 管道：双边缘笔画校验 + 无条件首轮微探针短路 + 单帧原图直喂 RapidOCR + rec_score 置信度加权 + 2D 角落空间 Box 水印抑制
+6. 长视频三层按需下钻 (--mode index 章节总览+长字幕折叠 -> --range START END 局部精读 -> --zoom START END --zoom-crop x1,y1,x2,y2 光学放大镜)
+7. 多口径 Token 节省统计（Gemini flat/tile768、OpenAI high-512、Claude Vision、Qwen 28×28）与可选 --comparison-chart / --debug-plot
 """
 
 from __future__ import annotations
@@ -291,6 +291,8 @@ class DigestItem:
     revisit_ref: str = ""
     trigger_reason: str = ""
     anchor_hist: Optional[np.ndarray] = None
+    priority_score: float = 1.0
+    high_detail: bool = False
 
 
 # ============================================================================
@@ -485,11 +487,6 @@ def check_environment() -> dict:
                 "installed": has_mod("funasr_onnx"),
                 "benefit": "阿里 SenseVoice ONNX 本地高速语音转文字 + 情绪/笑声标签",
                 "install": "pip install funasr-onnx",
-            },
-            "open_clip": {
-                "installed": has_mod("open_clip"),
-                "benefit": "启用 --query 时进行视觉语义按问题定向抽帧 (CLIP)",
-                "install": "pip install open_clip_torch",
             },
             "ffmpeg": {
                 "installed": bool(find_cli_binary("ffmpeg")),
@@ -847,9 +844,14 @@ def compute_block_hsv_hist(
             pmask = valid_mask[ys:ye, xs:xe]
             if cv2.countNonZero(pmask) < 16:
                 pmask = None
-            hist = cv2.calcHist([patch], [0, 1], pmask, [12, 8], [0, 180, 0, 256])
-            cv2.normalize(hist, hist)
-            feats.append(hist.flatten())
+            # 融合 H×S (75% 能量) 与亮度 V (25% 能量)，保持单块 L2 范数=1.0，修复黑白/灰底 UI 与明暗切换失明
+            hist_hs = cv2.calcHist([patch], [0, 1], pmask, [12, 8], [0, 180, 0, 256]).flatten()
+            cv2.normalize(hist_hs, hist_hs)
+            hist_v = cv2.calcHist([patch], [2], pmask, [12], [0, 256]).flatten()
+            cv2.normalize(hist_v, hist_v)
+            blk_feat = np.concatenate([hist_hs * math.sqrt(0.75), hist_v * math.sqrt(0.25)]).astype(np.float32)
+            cv2.normalize(blk_feat, blk_feat)
+            feats.append(blk_feat)
     return np.concatenate(feats)
 
 
@@ -1263,6 +1265,68 @@ def _load_faster_whisper_model(model_name: str, dev: str, compute_type: str) -> 
     return model
 
 
+def _check_speech_presence_wav(
+    wav_path: Path,
+    audio_arr: Optional[np.ndarray] = None,
+    min_speech_sec: Optional[float] = None,
+) -> Tuple[bool, float, str]:
+    """
+    前置轻量人声 VAD 门控：在冷启动 Whisper 模型前快速筛除纯 BGM / 纯环境音。
+    返回 (has_speech, speech_sec, method)。
+    优先使用 faster-whisper 内置 Silero VAD ONNX（CPU 毫秒级）；不可用时回退频带能量调制启发式。
+    """
+    samples = audio_arr if audio_arr is not None else _load_wav_mono_float32_16k(wav_path)
+    if samples is None or samples.size < 1600:
+        return False, 0.0, "empty"
+    dur = float(samples.size) / 16000.0
+    need_sec = float(min_speech_sec) if min_speech_sec is not None else (0.45 if dur <= 30.0 else 0.60)
+
+    # 1) 优先：Silero VAD ONNX（随 faster-whisper 自带，免加载 Whisper 大模型）
+    if importlib.util.find_spec("faster_whisper"):
+        try:
+            from faster_whisper.vad import VadOptions, get_speech_timestamps  # type: ignore
+            # 超长视频仅对最多前 90s + 中段 60s + 尾段 30s 采样？不，Silero ONNX 在 22m 上也仅需 ~1.5s；
+            # 但为极致速度，超过 180s 时均匀抽 3 段各 30s（共 90s）做快速探针即可判断全片是否有人声。
+            probe = samples
+            if dur > 180.0:
+                seg_n = 30 * 16000
+                mid_s = max(0, (samples.size - seg_n) // 2)
+                tail_s = max(0, samples.size - seg_n)
+                probe = np.ascontiguousarray(
+                    np.concatenate([samples[:seg_n], samples[mid_s:mid_s + seg_n], samples[tail_s:tail_s + seg_n]]),
+                    dtype=np.float32,
+                )
+            vad_opts = VadOptions(threshold=0.52, min_speech_duration_ms=260, min_silence_duration_ms=600)
+            ts_list = get_speech_timestamps(probe, vad_options=vad_opts, sampling_rate=16000)
+            speech_sec = sum(max(0, int(seg["end"]) - int(seg["start"])) for seg in ts_list) / 16000.0
+            return (speech_sec >= need_sec), round(speech_sec, 2), "silero-vad"
+        except Exception:
+            pass
+
+    # 2) 回退：轻量人声频带 (300~3400Hz) 能量占比 + 短时帧能量调制波动
+    try:
+        win = 1600  # 0.1s
+        n_win = min(600, samples.size // win)
+        if n_win < 4:
+            return True, dur, "fallback-short"
+        step_w = max(1, (samples.size // win) // n_win)
+        idxs = np.arange(0, samples.size - win + 1, win * step_w)[:n_win]
+        frames = np.stack([samples[i:i + win] for i in idxs], axis=0)
+        spec = np.abs(np.fft.rfft(frames * np.hanning(win)[None, :], axis=1)) ** 2
+        freqs = np.fft.rfftfreq(win, d=1.0 / 16000.0)
+        tot_e = np.sum(spec, axis=1) + 1e-12
+        band_e = np.sum(spec[:, (freqs >= 300.0) & (freqs <= 3400.0)], axis=1)
+        rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        p90 = float(np.percentile(rms, 90))
+        if p90 < 0.01:
+            return False, 0.0, "band-vad"
+        voice_like = (rms >= max(0.012, p90 * 0.22)) & ((band_e / tot_e) >= 0.35)
+        est_sec = float(np.mean(voice_like)) * dur
+        return (est_sec >= need_sec), round(est_sec, 2), "band-vad"
+    except Exception:
+        return True, dur, "fallback-err"
+
+
 def try_local_asr(
     wav_path: Path,
     max_time: float,
@@ -1270,20 +1334,28 @@ def try_local_asr(
     device: str = "auto",
     asr_model: str = "small",
     time_offset: float = 0.0,
+    enable_vad_gate: bool = True,
 ) -> Tuple[List[SubtitleCue], str]:
     """
-    可选本地离线 ASR（自动检测 GPU 加速、优先本地缓存秒开、异常平滑回退 CPU）：
-    1. faster_whisper (优先 CUDA float16，无 CUDA 自动降级 CPU int8)
+    可选本地离线 ASR（前置人声 VAD 门控 + GPU 自动加速 + 优先本地缓存秒开 + 异常平滑回退 CPU）：
+    1. faster_whisper (优先 CUDA float16，无 CUDA 自动降级 CPU int8；关闭 condition_on_previous_text 防滚雪球)
     2. openai whisper
     3. funasr_onnx (SenseVoiceSmall)
     """
+    audio_input = _load_wav_mono_float32_16k(wav_path)
+    if enable_vad_gate and audio_input is not None:
+        has_sp, sp_sec, vad_method = _check_speech_presence_wav(wav_path, audio_arr=audio_input)
+        if not has_sp:
+            log_info(f"      [ASR] 前置人声门控 ({vad_method}) 仅检出 {sp_sec:.2f}s 疑似语音，跳过模型冷启动。")
+            return [], ""
+
     if importlib.util.find_spec("faster_whisper"):
         os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         _register_nvidia_dll_dirs()
-        audio_input = _load_wav_mono_float32_16k(wav_path)
         transcribe_kwargs: Dict[str, object] = {
             "language": lang if lang != "auto" else None,
             "vad_filter": True,
+            "condition_on_previous_text": False,
         }
         if lang == "zh":
             transcribe_kwargs["initial_prompt"] = "以下是普通话简体中文口播内容。"
@@ -1781,11 +1853,18 @@ def auto_detect_subtitle_band(
     prev_grad: Optional[np.ndarray] = None
     prev_top: Optional[np.ndarray] = None
 
+    pair_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 1))
     for k in idxs:
         g_full = gray_frames[int(k)]
         roi = g_full[:, cx1:cx2]
         top_roi = g_full[:top_end, cx1:cx2]
-        gx_bin = (np.abs(cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3)) > 52.0).astype(np.float32)
+        # 笔画正负双边缘配对校验：真实文字笔画两侧同时存在正/负水平梯度，过滤人物轮廓/背景单侧长边
+        gx_signed = cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3)
+        pos_e = (gx_signed > 52.0).astype(np.uint8)
+        neg_e = (gx_signed < -52.0).astype(np.uint8)
+        near_neg = cv2.dilate(neg_e, pair_kernel)
+        near_pos = cv2.dilate(pos_e, pair_kernel)
+        gx_bin = (((pos_e & near_neg) | (neg_e & near_pos)) > 0).astype(np.float32)
         strips = np.array_split(np.mean(gx_bin, axis=1), N_ROW_STRIPS)
         strip_edges.append(np.array([float(np.mean(s)) for s in strips], dtype=np.float32))
         if prev_grad is not None and prev_top is not None:
@@ -1801,11 +1880,16 @@ def auto_detect_subtitle_band(
     mean_edge = np.mean(edge_mat, axis=0)
     if len(strip_diffs) >= 4:
         diff_mat = np.stack(strip_diffs, axis=0)
-        p88_diff = np.percentile(diff_mat, 88, axis=0)
+        # 双边缘配对已滤除大部分背景运动；静止字幕换句占比低，结合 p95 与“极静+单次强换句阶跃”
+        p95_diff = np.percentile(diff_mat, 95, axis=0)
+        max_diff = np.max(diff_mat, axis=0)
         med_diff = np.median(diff_mat, axis=0)
-        spike_counts = np.sum(diff_mat > np.maximum(0.016, med_diff * 2.3), axis=0)
-        is_sub_like = (p88_diff > 0.015) & (med_diff < 0.045) & (spike_counts >= 2)
-        temporal_switch = np.where(is_sub_like, p88_diff / (med_diff + 0.025), 0.0)
+        spike_counts = np.sum(diff_mat > np.maximum(0.018, med_diff * 2.5), axis=0)
+        multi_switch = (mean_edge > 0.035) & (p95_diff > 0.020) & (med_diff < 0.040) & (spike_counts >= 2)
+        single_strong_switch = (mean_edge > 0.12) & (med_diff < 0.015) & (max_diff >= 0.12)
+        is_sub_like = multi_switch | single_strong_switch
+        eff_jump = np.where(multi_switch, p95_diff, max_diff * 0.70)
+        temporal_switch = np.where(is_sub_like, eff_jump / (med_diff + 0.028), 0.0)
     else:
         temporal_switch = np.zeros(N_ROW_STRIPS, dtype=np.float32)
 
@@ -2506,37 +2590,6 @@ def scan_video_dynamics(
     return metrics, video_info, sub_band, sub_auto_found
 
 
-def try_clip_query_scoring(metrics: Sequence[FrameMetric], query: str) -> bool:
-    """可选视觉语义打分（安装 open_clip 后自动启用，借鉴 AKS 相关性+覆盖度思路）"""
-    if not query or not importlib.util.find_spec("open_clip"):
-        return False
-    try:
-        import open_clip  # type: ignore
-        import torch  # type: ignore
-        log_info("      [CLIP] 使用 open_clip 计算按问题语义相关性 ...")
-        model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k")
-        tokenizer = open_clip.get_tokenizer("ViT-B-32")
-        model.eval()
-        with torch.no_grad():
-            txt_feat = model.encode_text(tokenizer([query]))
-            txt_feat = txt_feat / txt_feat.norm(dim=-1, keepdim=True)
-            valid = [m for m in metrics if (not m.is_blur) and m.small_bgr is not None]
-            # 最多均匀采样 64 帧打分并插值，CPU 依然很快
-            step = max(1, len(valid) // 64)
-            picks = valid[::step]
-            imgs = torch.stack([preprocess(Image.fromarray(cv2.cvtColor(m.small_bgr, cv2.COLOR_BGR2RGB))) for m in picks])
-            img_feats = model.encode_image(imgs)
-            img_feats = img_feats / img_feats.norm(dim=-1, keepdim=True)
-            sims = (img_feats @ txt_feat.T).squeeze(-1).cpu().numpy()
-            s_min, s_max = float(sims.min()), float(sims.max())
-            norm_sims = (sims - s_min) / max(1e-5, s_max - s_min)
-            for m, sv in zip(picks, norm_sims):
-                m.query_sim = float(sv)
-        return True
-    except Exception:
-        return False
-
-
 # ============================================================================
 # 智能 Seek + 顺序抽取器（短视频零偏移，长视频跨大间隔快速跳转提速）
 # ============================================================================
@@ -2611,7 +2664,7 @@ def clean_ocr_text(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def score_ocr_candidate(text: str) -> float:
+def score_ocr_candidate(text: str, conf: Optional[float] = None) -> float:
     t = clean_ocr_text(text)
     if not t:
         return -1.0
@@ -2620,7 +2673,12 @@ def score_ocr_candidate(text: str) -> float:
     noise = len(re.findall(r"[^\u4e00-\u9fffA-Za-z0-9，。！？、,.!?:：;；“”\"'（）()【】%℃·\- ]", t))
     if cjk == 0 and alnum < 3:
         return 0.0
-    return cjk * 2.2 + alnum * 0.9 - noise * 2.5
+    base = cjk * 2.2 + alnum * 0.9 - noise * 2.5
+    if conf is not None:
+        c_clamped = max(0.0, min(1.0, float(conf)))
+        weight = max(0.20, min(1.25, 0.35 + 0.95 * (c_clamped ** 1.6)))
+        return base * weight
+    return base
 
 
 def is_platform_noise_text(text: str) -> bool:
@@ -2792,26 +2850,41 @@ def _get_rapidocr_engine(device: str = "auto") -> object:
     return eng
 
 
+def _unpack_ocr_token(tok: Tuple) -> Tuple[str, float, float, float]:
+    """统一解包 OCR 词块元组，向后兼容 (text, cx) / (text, cx, cy) / (text, cx, cy, conf)。"""
+    n = len(tok)
+    txt = str(tok[0])
+    cx = float(tok[1]) if n >= 2 else 0.5
+    cy = float(tok[2]) if n >= 3 else 0.5
+    conf = float(tok[3]) if n >= 4 else 0.85
+    return txt, cx, cy, conf
+
+
 def suppress_static_edge_tokens(
-    window_token_lists: Sequence[Sequence[Tuple[str, float]]],
+    window_token_lists: Sequence[Sequence[Tuple]],
     min_windows: int = 5,
     min_ratio: float = 0.35,
 ) -> List[List[str]]:
     """
-    无硬编码坐标/平台名的「高频常驻边缘词块抑制」：
-    统计跨时间窗在左右边缘（cx < 0.28 或 cx > 0.72）反复出现且文本高度相似的短词块
-    （例如固定水印/角标/频道号，即使被 OCR 稳定误识为固定串如“并营号”），自动剔除；
+    无硬编码坐标/平台名的「高频常驻边缘词块 + 2D 空间角落 Box 聚类抑制」：
+    1. 文本相似聚类：统计跨时间窗在左右边缘（cx < 0.28 或 cx > 0.72）反复出现且文本相似的短词块；
+    2. 空间角落 Box 聚类：当携带 (cx, cy, conf) 时，若极角区（cx < 0.16 或 cx > 0.84）同一物理位置
+       在 >=45% 窗口反复出现低中置信度短词（如半透明水印每帧被 OCR 错认成不同乱码），自动剔除；
     动态水印或低频正常字幕词块不做误删。
-    输入：每个窗口对应的 [(text, cx_norm), ...] 列表。
     """
     n_win = len(window_token_lists)
     if n_win < min_windows:
-        return [[t for t, _ in toks] for toks in window_token_lists]
+        return [[_unpack_ocr_token(tok)[0] for tok in toks] for toks in window_token_lists]
 
-    # 仅收集位于左右边缘区域的短词块做跨窗模糊聚类
+    has_2d_coords = any(len(tok) >= 3 for toks in window_token_lists for tok in toks)
+
+    # 1) 文本相似度聚类
     clusters: List[Tuple[str, str, set[int]]] = []  # (side, rep_norm, win_ids)
+    # 2) 极角 2D 空间 Box 聚类: [side, sum_cx, sum_cy, sum_conf, count, win_ids]
+    box_clusters: List[List[object]] = []
     for wi, toks in enumerate(window_token_lists):
-        for txt, cx in toks:
+        for raw_tok in toks:
+            txt, cx, cy, conf = _unpack_ocr_token(raw_tok)
             if 0.28 <= cx <= 0.72:
                 continue
             side = "L" if cx < 0.28 else "R"
@@ -2834,14 +2907,44 @@ def suppress_static_edge_tokens(
             else:
                 clusters.append((side, norm, {wi}))
 
+            if has_2d_coords and (cx < 0.16 or cx > 0.84) and len(norm) <= 10:
+                matched_bi = -1
+                for bi, bc in enumerate(box_clusters):
+                    if bc[0] != side:
+                        continue
+                    cnt_b = int(bc[4])  # type: ignore[arg-type]
+                    mcx = float(bc[1]) / cnt_b  # type: ignore[arg-type]
+                    mcy = float(bc[2]) / cnt_b  # type: ignore[arg-type]
+                    if abs(cx - mcx) <= 0.06 and abs(cy - mcy) <= 0.16:
+                        matched_bi = bi
+                        break
+                if matched_bi >= 0:
+                    bc = box_clusters[matched_bi]
+                    bc[1] = float(bc[1]) + cx  # type: ignore[arg-type]
+                    bc[2] = float(bc[2]) + cy  # type: ignore[arg-type]
+                    bc[3] = float(bc[3]) + conf  # type: ignore[arg-type]
+                    bc[4] = int(bc[4]) + 1  # type: ignore[arg-type]
+                    bc[5].add(wi)  # type: ignore[attr-defined]
+                else:
+                    box_clusters.append([side, cx, cy, conf, 1, {wi}])
+
     min_hits = max(4, int(math.ceil(n_win * min_ratio)))
     static_reps: List[Tuple[str, str]] = [
         (side, rep) for side, rep, wids in clusters if len(wids) >= min_hits
     ]
-    if not static_reps:
-        return [[t for t, _ in toks] for toks in window_token_lists]
+    min_box_hits = max(4, int(math.ceil(n_win * max(0.45, min_ratio))))
+    static_boxes: List[Tuple[str, float, float]] = []
+    for bc in box_clusters:
+        wids = bc[5]  # type: ignore[assignment]
+        cnt_b = int(bc[4])  # type: ignore[arg-type]
+        mean_conf = float(bc[3]) / max(1, cnt_b)  # type: ignore[arg-type]
+        if len(wids) >= min_box_hits and mean_conf < 0.88:  # type: ignore[arg-type]
+            static_boxes.append((str(bc[0]), float(bc[1]) / cnt_b, float(bc[2]) / cnt_b))  # type: ignore[arg-type]
 
-    def _is_static_edge(txt: str, cx: float) -> bool:
+    if not static_reps and not static_boxes:
+        return [[_unpack_ocr_token(tok)[0] for tok in toks] for toks in window_token_lists]
+
+    def _is_static_edge(txt: str, cx: float, cy: float) -> bool:
         if 0.28 <= cx <= 0.72:
             return False
         side = "L" if cx < 0.28 else "R"
@@ -2857,13 +2960,98 @@ def suppress_static_edge_tokens(
                 return True
             if difflib.SequenceMatcher(None, norm, s_rep).ratio() >= 0.62:
                 return True
+        if has_2d_coords and (cx < 0.16 or cx > 0.84) and len(norm) <= 12:
+            for b_side, bcx, bcy in static_boxes:
+                if b_side == side and abs(cx - bcx) <= 0.065 and abs(cy - bcy) <= 0.18:
+                    return True
         return False
 
     cleaned: List[List[str]] = []
     for toks in window_token_lists:
-        kept = [txt for txt, cx in toks if not _is_static_edge(txt, cx)]
+        kept: List[str] = []
+        for raw_tok in toks:
+            txt, cx, cy, _ = _unpack_ocr_token(raw_tok)
+            if not _is_static_edge(txt, cx, cy):
+                kept.append(txt)
         cleaned.append(kept)
     return cleaned
+
+
+def _parse_rapidocr_result(
+    res: object,
+    img_w: float,
+    img_h: float,
+    min_conf: float = 0.58,
+) -> List[Tuple[str, float, float, float]]:
+    """解析 RapidOCR 单帧结果，返回按从左到右排序的 [(text, cx_norm, cy_norm, rec_score), ...]。"""
+    if not res:
+        return []
+    parsed: List[Tuple[float, str, float, float]] = []
+    for item in res:  # type: ignore[attr-defined]
+        conf = float(item[2])
+        if conf < min_conf:
+            continue
+        txt = str(item[1] or "").strip()
+        if not txt:
+            continue
+        # 过滤极短且置信度偏低的背景纹理幻觉词
+        norm_len = len(normalize_sub_text(txt))
+        if norm_len <= 1 and conf < 0.72:
+            continue
+        box = item[0]
+        try:
+            xs = [float(pt[0]) for pt in box]
+            ys = [float(pt[1]) for pt in box]
+            cx_norm = max(0.0, min(1.0, (sum(xs) / max(1, len(xs))) / max(1.0, img_w)))
+            cy_norm = max(0.0, min(1.0, (sum(ys) / max(1, len(ys))) / max(1.0, img_h)))
+        except Exception:
+            cx_norm, cy_norm = 0.5, 0.5
+        parsed.append((cx_norm, txt, cy_norm, conf))
+    parsed.sort(key=lambda x: x[0])
+    return [(t, cx, cy, cf) for cx, t, cy, cf in parsed]
+
+
+def batch_ocr_arrays_with_boxes(
+    images_bgr: Sequence[np.ndarray],
+    lang_tag: str = "zh-Hans-CN",
+    device: str = "auto",
+    scratch_dir: Optional[Path] = None,
+) -> Tuple[List[List[Tuple[str, float, float, float]]], str]:
+    """
+    零落盘批量 OCR：直接向 RapidOCR 喂内存 BGR ndarray，消灭临时 PNG 编码写盘与读盘开销。
+    仅在 RapidOCR 不可用或异常时才惰性落盘回退 Windows 原生 OCR。
+    返回 [(text, cx_norm, cy_norm, rec_score), ...] 列表。
+    """
+    if not images_bgr:
+        return [], "none"
+
+    try:
+        engine = _get_rapidocr_engine(device=device)
+        all_tokens: List[List[Tuple[str, float, float, float]]] = []
+        for arr in images_bgr:
+            if arr is None or arr.size == 0:
+                all_tokens.append([])
+                continue
+            ih, iw = float(arr.shape[0]), float(arr.shape[1])
+            res, _ = engine(arr)  # type: ignore[operator]
+            all_tokens.append(_parse_rapidocr_result(res, iw, ih))
+        return all_tokens, "RapidOCR"
+    except ImportError:
+        pass
+    except Exception as exc:
+        log_info(f"      [OCR] RapidOCR 执行异常，回退系统 OCR: {exc}")
+
+    # 惰性落盘回退 Windows 原生 OCR
+    tmp_parent = str(scratch_dir) if scratch_dir is not None else None
+    with tempfile.TemporaryDirectory(dir=tmp_parent, prefix=".ocr_tmp_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        crop_paths: List[Path] = []
+        for i, arr in enumerate(images_bgr):
+            cp = tmp_path / f"ocr_{i:04d}.png"
+            imwrite_unicode(cp, arr)
+            crop_paths.append(cp)
+        texts, eng = _batch_ocr_windows_native(crop_paths, lang_tag=lang_tag)
+    return [[(t, 0.5, 0.5, 0.80)] if t else [] for t in texts], eng
 
 
 def batch_ocr_images_with_boxes(
@@ -2871,7 +3059,7 @@ def batch_ocr_images_with_boxes(
     lang_tag: str = "zh-Hans-CN",
     device: str = "auto",
 ) -> Tuple[List[List[Tuple[str, float]]], str]:
-    """批量 OCR 并返回每张图的 [(text, cx_norm), ...] 词块列表；无框引擎默认 cx_norm=0.5。"""
+    """批量 OCR（文件路径兼容接口），返回每张图的 [(text, cx_norm), ...] 词块列表。"""
     if not crop_paths:
         return [], "none"
 
@@ -2880,28 +3068,14 @@ def batch_ocr_images_with_boxes(
         all_tokens: List[List[Tuple[str, float]]] = []
         for p in crop_paths:
             img_arr = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
-            img_w = float(img_arr.shape[1]) if (img_arr is not None and img_arr.size > 0) else 1.0
-            res, _ = engine(img_arr if img_arr is not None else str(p))  # type: ignore[operator]
-            toks: List[Tuple[str, float]] = []
-            if res:
-                # 按从左到右排序拼接，保留水平中心归一化坐标
-                parsed: List[Tuple[float, str]] = []
-                for item in res:
-                    if float(item[2]) < 0.55:
-                        continue
-                    txt = str(item[1] or "").strip()
-                    if not txt:
-                        continue
-                    box = item[0]
-                    try:
-                        xs = [float(pt[0]) for pt in box]
-                        cx_norm = max(0.0, min(1.0, (sum(xs) / max(1, len(xs))) / max(1.0, img_w)))
-                    except Exception:
-                        cx_norm = 0.5
-                    parsed.append((cx_norm, txt))
-                parsed.sort(key=lambda x: x[0])
-                toks = [(t, cx) for cx, t in parsed]
-            all_tokens.append(toks)
+            if img_arr is None or img_arr.size == 0:
+                res, _ = engine(str(p))  # type: ignore[operator]
+                toks4 = _parse_rapidocr_result(res, 1.0, 1.0)
+            else:
+                ih, iw = float(img_arr.shape[0]), float(img_arr.shape[1])
+                res, _ = engine(img_arr)  # type: ignore[operator]
+                toks4 = _parse_rapidocr_result(res, iw, ih)
+            all_tokens.append([(t, cx) for t, cx, _, _ in toks4])
         return all_tokens, "RapidOCR"
     except ImportError:
         pass
@@ -3004,25 +3178,58 @@ ConvertTo-Json -InputObject @($results) -Compress | Set-Content -LiteralPath '{s
     return ["" for _ in crop_paths], "none"
 
 
-def prepare_subtitle_variants(crops: Sequence[np.ndarray]) -> List[np.ndarray]:
-    base = crops[0]
-    target_h = max(144, min(220, base.shape[0] * 2))
-
-    def upscale_pad(img: np.ndarray, border_val: Tuple[int, int, int]) -> np.ndarray:
-        scale = target_h / max(1, img.shape[0])
-        resized = cv2.resize(img, (max(32, int(round(img.shape[1] * scale))), target_h), interpolation=cv2.INTER_LANCZOS4)
-        return cv2.copyMakeBorder(resized, 22, 22, 28, 28, cv2.BORDER_CONSTANT, value=border_val)
-
-    if len(crops) >= 3:
-        stack = np.stack([cv2.resize(c, (base.shape[1], base.shape[0])) for c in crops], axis=0)
-        med = np.median(stack, axis=0).astype(np.uint8)
+def prepare_subtitle_variants(
+    crops: Sequence[np.ndarray],
+    include_binary_variants: bool = False,
+) -> List[np.ndarray]:
+    """
+    v4.2 字幕 OCR 预处理：
+    - 彻底废除跨帧像素级 np.median（动态背景/换句时撕裂笔画）；改选单帧最清晰原图直喂。
+    - 默认 include_binary_variants=False 仅输出 1 张适度缩放 + 柔和留白的原彩 BGR 图，
+      避免 HSV 硬阈值二值化把半透明水印/高光噪点抠进文本区，同时 CPU OCR 耗时直降 2~3×。
+    - 仅在回退 Windows 原生 OCR 或显式调用时生成可选增强变体。
+    """
+    if len(crops) == 1:
+        base = crops[0]
     else:
-        med = base
+        base = max(
+            crops,
+            key=lambda c: float(cv2.Laplacian(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+            if (c is not None and c.size > 0)
+            else -1.0,
+        )
 
-    variants = [upscale_pad(med, (24, 24, 24))]
-    hsv = cv2.cvtColor(med, cv2.COLOR_BGR2HSV)
+    h0, w0 = base.shape[:2]
+    # RapidOCR (DBNet) 对超扁长条 (w/h > 3.5) 存在感受野坍塌与跨框粘连：
+    # 1) 将宽度收敛到 <= 720px（过矮 360p 条适度放大保字高）；
+    # 2) 上下补柔和暗边留白使画布纵横比 <= 2.8:1，兼顾 CPU 速度与检测召回/分离精度。
+    max_w = 720.0
+    if w0 > max_w:
+        scale = max_w / float(w0)
+    elif h0 < 56:
+        scale = min(max_w / max(1.0, float(w0)), 112.0 / max(1.0, float(h0)))
+    else:
+        scale = 1.0
+
+    def scale_pad(img: np.ndarray, border_val: Tuple[int, int, int]) -> np.ndarray:
+        if abs(scale - 1.0) > 0.03:
+            nw = max(32, int(round(img.shape[1] * scale)))
+            nh = max(24, int(round(img.shape[0] * scale)))
+            interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+            resized = cv2.resize(img, (nw, nh), interpolation=interp)
+        else:
+            resized = img
+        rh, rw = resized.shape[:2]
+        min_canvas_h = max(rh + 32, min(320, int(round(rw / 2.65)))) if not include_binary_variants else (rh + 32)
+        pad_y = max(16, (min_canvas_h - rh) // 2)
+        return cv2.copyMakeBorder(resized, pad_y, pad_y, 18, 18, cv2.BORDER_CONSTANT, value=border_val)
+
+    variants = [scale_pad(base, (24, 24, 24))]
+    if not include_binary_variants:
+        return variants
+
+    hsv = cv2.cvtColor(base, cv2.COLOR_BGR2HSV)
     h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
-    # 覆盖短视频最常见的白字/亮黄字/亮青字 + 深色描边样式
     is_white = (v_ch >= 185) & (s_ch <= 95)
     is_yellow = (h_ch >= 14) & (h_ch <= 42) & (s_ch >= 85) & (v_ch >= 185)
     is_cyan = (h_ch >= 78) & (h_ch <= 105) & (s_ch >= 75) & (v_ch >= 185)
@@ -3032,20 +3239,18 @@ def prepare_subtitle_variants(crops: Sequence[np.ndarray]) -> List[np.ndarray]:
     text_region = cv2.dilate(cv2.bitwise_and(bright_mask, near_dark), _KERNEL_DILATE_3)
     ink_ratio = float(np.count_nonzero(text_region)) / max(1, text_region.size)
     if 0.008 <= ink_ratio <= 0.42:
-        # 用 HSV 亮度 V 通道做柔和反色，让亮黄/亮青文字也能呈现高对比度深色笔画
         val_f = v_ch.astype(np.float32)
         soft_inv = np.clip((248.0 - val_f) * 1.55, 0.0, 255.0).astype(np.uint8)
         doc = np.where(text_region > 0, soft_inv, 255).astype(np.uint8)
-        variants.append(upscale_pad(cv2.cvtColor(doc, cv2.COLOR_GRAY2BGR), (255, 255, 255)))
+        variants.append(scale_pad(cv2.cvtColor(doc, cv2.COLOR_GRAY2BGR), (255, 255, 255)))
 
-    # 白底细黑描边白字专用变体：仅在纯白高亮背景占比 >= 32% 且存在细黑描边时触发
     pure_white_bg = float(np.mean((v_ch >= 225) & (s_ch <= 35)))
     dark_stroke_ratio = float(np.mean(v_ch <= 95))
     if pure_white_bg >= 0.32 and 0.006 <= dark_stroke_ratio <= 0.18:
         stroke_bin = (v_ch <= 105).astype(np.uint8) * 255
         stroke_closed = cv2.morphologyEx(stroke_bin, cv2.MORPH_CLOSE, _KERNEL_OPEN_3)
         white_doc = cv2.bitwise_not(stroke_closed)
-        variants.append(upscale_pad(cv2.cvtColor(white_doc, cv2.COLOR_GRAY2BGR), (255, 255, 255)))
+        variants.append(scale_pad(cv2.cvtColor(white_doc, cv2.COLOR_GRAY2BGR), (255, 255, 255)))
     return variants
 
 
@@ -3116,23 +3321,33 @@ def extract_hard_subs_and_title(
                     ediff = float(np.mean(cv2.absdiff(e_a, e_b))) / 255.0
                 else:
                     ediff = float(sharp_metrics[j + 1].sub_edge_diff)
-                if ediff >= 0.055 or (sharp_metrics[j + 1].timestamp - sharp_metrics[i].timestamp >= 2.2):
+                cut_with_text_change = (
+                    sharp_metrics[j + 1].hist_diff >= preset.scene_cut_threshold and ediff >= 0.032
+                )
+                if ediff >= 0.055 or cut_with_text_change or (sharp_metrics[j + 1].timestamp - sharp_metrics[i].timestamp >= 2.2):
                     break
                 j += 1
             win_slice = sharp_metrics[i:j + 1]
-            if len(win_slice) >= 3:
-                picks = [win_slice[len(win_slice) // 4], win_slice[len(win_slice) // 2], win_slice[(len(win_slice) * 3) // 4]]
-            else:
-                picks = [max(win_slice, key=lambda x: x.sharpness)]
-            sub_windows.append((win_slice[0].timestamp, win_slice[-1].timestamp + sample_dt, [p.frame_idx for p in picks]))
+            win_st = win_slice[0].timestamp
+            win_et = win_slice[-1].timestamp + sample_dt
+            # 前置过滤 <0.25s 的瞬态运动碎窗，避免送入 OCR 空转
+            if (win_et - win_st) >= 0.25:
+                # 仅选窗口内最清晰单帧（避开跨帧 median 撕裂笔画，解码量直接降 3×）
+                best_m = max(win_slice, key=lambda x: x.sharpness)
+                sub_windows.append((win_st, win_et, [best_m.frame_idx]))
             i = j + 1
 
-    # 当自动探测未命中且窗口较多时，采用“两步探针 OCR”：
-    # 先均匀探针 6 窗，命中 >=2 条有效字幕则全量提取（窗口上限随有效时长平滑缩放）
+    # v4.2 无条件首轮内存微探针短路（不再被 sub_band_strict 误报一票否决）：
+    # 窗口数 > 6 时先均匀探针 4~5 窗，命中有效字幕再全量提取，无字幕视频立省 85%+ OCR 耗时
     full_sub_windows = list(sub_windows)
-    probe_mode = (not sub_band_strict) and len(full_sub_windows) > 8
+    probe_mode = len(full_sub_windows) > 6
     if probe_mode:
-        probe_pos = sorted({int(x) for x in np.linspace(0, len(full_sub_windows) - 1, 6, dtype=int)})
+        n_probe = 5 if sub_band_strict else 6
+        lo_p = max(0, int(round((len(full_sub_windows) - 1) * 0.06)))
+        hi_p = min(len(full_sub_windows) - 1, int(round((len(full_sub_windows) - 1) * 0.94)))
+        if hi_p <= lo_p:
+            lo_p, hi_p = 0, len(full_sub_windows) - 1
+        probe_pos = sorted({int(x) for x in np.linspace(lo_p, hi_p, n_probe, dtype=int)})
         first_windows = [full_sub_windows[pi] for pi in probe_pos]
     else:
         probe_pos = []
@@ -3154,59 +3369,66 @@ def extract_hard_subs_and_title(
         return [], "", ""
 
     w_full, h_full = video_info["width"], video_info["height"]
-    # 放宽横屏左右裁切（不硬砍角标区，改由跨窗高频常驻边缘词块抑制自适应过滤静态角标/水印）
+    # 放宽横屏左右裁切（不硬砍角标区，改由跨窗文本+2D 空间角落 Box 聚类抑制静态水印）
     sx1 = int(w_full * 0.04)
     sx2 = int(w_full * (0.86 if is_vertical else 0.96))
     sy1, sy2 = int(h_full * sub_band[0]), int(h_full * sub_band[1])
+    # RapidOCR 原图直喂精度最高；仅在未装 RapidOCR 将回退 Windows 原生 OCR 时启用二值增强变体
+    use_binary_variants = not bool(importlib.util.find_spec("rapidocr_onnxruntime"))
+
+    def _mean_conf(toks: Sequence[Tuple[str, float, float, float]]) -> float:
+        if not toks:
+            return 0.0
+        w_sum = sum(max(1, len(normalize_sub_text(t))) for t, _, _, _ in toks)
+        return sum(max(1, len(normalize_sub_text(t))) * cf for t, _, _, cf in toks) / max(1, w_sum)
 
     def _run_window_ocr(
         win_list: Sequence[Tuple[float, float, List[int]]],
         fmap: Dict[int, np.ndarray],
-        tmp_path: Path,
-        prefix: str,
         extra_title_idxs: Sequence[int] = (),
-    ) -> Tuple[List[Tuple[float, float, List[Tuple[str, float]]]], List[str], str]:
-        crop_paths: List[Path] = []
+    ) -> Tuple[List[Tuple[float, float, List[Tuple[str, float, float, float]]]], List[str], str]:
+        img_arrays: List[np.ndarray] = []
         sub_variant_slices: List[Tuple[float, float, int, int]] = []
-        for wi, (st, et, idxs) in enumerate(win_list):
+        for st, et, idxs in win_list:
             crops = [fmap[fi][sy1:sy2, sx1:sx2] for fi in idxs if fi in fmap and fmap[fi][sy1:sy2, sx1:sx2].size > 0]
             if not crops:
                 continue
-            p_start = len(crop_paths)
-            for vi, var_img in enumerate(prepare_subtitle_variants(crops)):
-                cp = tmp_path / f"{prefix}_{wi:04d}_v{vi}.png"
-                imwrite_unicode(cp, var_img)
-                crop_paths.append(cp)
-            sub_variant_slices.append((st, et, p_start, len(crop_paths)))
+            p_start = len(img_arrays)
+            for var_img in prepare_subtitle_variants(crops, include_binary_variants=use_binary_variants):
+                img_arrays.append(var_img)
+            sub_variant_slices.append((st, et, p_start, len(img_arrays)))
 
         title_variant_slices: List[Tuple[int, int]] = []
         if extra_title_idxs:
             ty1, ty2 = int(h_full * preset.top_title_band[0]), int(h_full * preset.top_title_band[1])
-            for ti, fi in enumerate(extra_title_idxs):
+            for fi in extra_title_idxs:
                 frm = fmap.get(fi)
                 if frm is None:
                     continue
                 tc = frm[ty1:ty2, int(w_full * 0.04):int(w_full * 0.96)]
                 if tc.size == 0:
                     continue
-                t_start = len(crop_paths)
-                for vi, var_img in enumerate(prepare_subtitle_variants([tc])):
-                    cp = tmp_path / f"title_{ti}_v{vi}.png"
-                    imwrite_unicode(cp, var_img)
-                    crop_paths.append(cp)
-                title_variant_slices.append((t_start, len(crop_paths)))
+                t_start = len(img_arrays)
+                for var_img in prepare_subtitle_variants([tc], include_binary_variants=use_binary_variants):
+                    img_arrays.append(var_img)
+                title_variant_slices.append((t_start, len(img_arrays)))
 
-        tok_lists, eng = batch_ocr_images_with_boxes(crop_paths, lang_tag=ocr_lang, device=device)
-        out_win_tokens: List[Tuple[float, float, List[Tuple[str, float]]]] = []
+        tok_lists, eng = batch_ocr_arrays_with_boxes(
+            img_arrays,
+            lang_tag=ocr_lang,
+            device=device,
+            scratch_dir=scratch_dir or video_path.parent,
+        )
+        out_win_tokens: List[Tuple[float, float, List[Tuple[str, float, float, float]]]] = []
         for st, et, p_start, p_end in sub_variant_slices:
-            best_toks: List[Tuple[str, float]] = []
+            best_toks: List[Tuple[str, float, float, float]] = []
             best_sc = -1e9
             for ci, k in enumerate(range(p_start, p_end)):
                 toks = tok_lists[k]
                 if not toks:
                     continue
-                joined = clean_ocr_text(" ".join(t for t, _ in toks))
-                sc = score_ocr_candidate(joined) + (0.5 if ci == 0 else 0.0)
+                joined = clean_ocr_text(" ".join(t for t, _, _, _ in toks))
+                sc = score_ocr_candidate(joined, conf=_mean_conf(toks)) + (0.6 if ci == 0 else 0.0)
                 if sc > best_sc:
                     best_sc, best_toks = sc, toks
             if best_toks and best_sc >= 3.5:
@@ -3216,55 +3438,75 @@ def extract_hard_subs_and_title(
         for t_start, t_end in title_variant_slices:
             best_t, best_tsc = "", -1e9
             for vi, k in enumerate(range(t_start, t_end)):
-                joined = clean_ocr_text(" ".join(t for t, _ in tok_lists[k]))
+                toks = tok_lists[k]
+                joined = clean_ocr_text(" ".join(t for t, _, _, _ in toks))
                 if not joined:
                     continue
-                sc = score_ocr_candidate(joined) + (0.5 if vi == 0 else 0.0)
+                sc = score_ocr_candidate(joined, conf=_mean_conf(toks)) + (0.6 if vi == 0 else 0.0)
                 if sc > best_tsc:
                     best_tsc, best_t = sc, joined
             if best_tsc >= 4.0 and not is_platform_noise_text(best_t):
                 out_tcands.append(best_t)
         return out_win_tokens, out_tcands, eng
 
-    def _tokens_to_cues(win_tok_items: Sequence[Tuple[float, float, List[Tuple[str, float]]]]) -> List[SubtitleCue]:
+    def _tokens_to_cues(
+        win_tok_items: Sequence[Tuple[float, float, List[Tuple[str, float, float, float]]]]
+    ) -> List[SubtitleCue]:
         if not win_tok_items:
             return []
-        suppressed = suppress_static_edge_tokens([item[2] for item in win_tok_items])
+        # 逐词块先剔除独立平台水印框（如“抖音号：xxx”），避免与居中正常字幕拼成一句
+        filtered_items = [
+            (st, et, [tok for tok in orig_toks if not is_platform_noise_text(tok[0])])
+            for st, et, orig_toks in win_tok_items
+        ]
+        suppressed = suppress_static_edge_tokens([item[2] for item in filtered_items])
         res_cues: List[SubtitleCue] = []
-        for (st, et, _), kept_parts in zip(win_tok_items, suppressed):
+        for (st, et, orig_toks), kept_parts in zip(filtered_items, suppressed):
             txt = clean_ocr_text(" ".join(kept_parts))
-            if txt and score_ocr_candidate(txt) >= 3.5:
+            if not txt:
+                continue
+            kept_set = set(kept_parts)
+            kept_confs = [cf for t, _, _, cf in orig_toks if t in kept_set]
+            m_conf = (sum(kept_confs) / len(kept_confs)) if kept_confs else None
+            if score_ocr_candidate(txt, conf=m_conf) >= 3.5:
                 res_cues.append(SubtitleCue(start=st, end=et, text=txt))
         return res_cues
 
     frame_map = extract_exact_frames(video_path, needed)
-    with tempfile.TemporaryDirectory(dir=str(scratch_dir or video_path.parent), prefix=".ocr_tmp_") as tmpdir:
-        tmp_path = Path(tmpdir)
-        win_tokens, t_cands, engine_name = _run_window_ocr(
-            first_windows, frame_map, tmp_path, prefix="sub", extra_title_idxs=title_indices
+    win_tokens, t_cands, engine_name = _run_window_ocr(
+        first_windows, frame_map, extra_title_idxs=title_indices
+    )
+    if probe_mode:
+        probe_cues = _tokens_to_cues(win_tokens)
+        probe_valid = [
+            c for c in merge_duplicate_cues(probe_cues)
+            if score_ocr_candidate(c.text) >= 4.5 and len(normalize_sub_text(c.text)) >= 3
+        ]
+        probe_high_conf = any(
+            _mean_conf(toks) >= 0.78 and len(normalize_sub_text("".join(t for t, _, _, _ in toks))) >= 3
+            and not is_platform_noise_text(" ".join(t for t, _, _, _ in toks))
+            for _, _, toks in win_tokens
         )
-        if probe_mode:
-            probe_cues = _tokens_to_cues(win_tokens)
-            probe_valid = [
-                c for c in merge_duplicate_cues(probe_cues)
-                if score_ocr_candidate(c.text) >= 4.5 and len(normalize_sub_text(c.text)) >= 3
-            ]
-            if len(probe_valid) >= 2:
-                probe_set = set(probe_pos)
-                rem_windows = [full_sub_windows[k] for k in range(len(full_sub_windows)) if k not in probe_set]
-                rem_cap = max(45, max_ocr_wins - len(probe_pos))
-                if len(rem_windows) > rem_cap:
-                    keep_r = sorted({int(x) for x in np.linspace(0, len(rem_windows) - 1, rem_cap, dtype=int)})
-                    rem_windows = [rem_windows[kr] for kr in keep_r]
-                rem_needed = [fi for _, _, idxs in rem_windows for fi in idxs if fi not in frame_map]
-                if rem_needed:
-                    frame_map.update(extract_exact_frames(video_path, rem_needed))
-                more_tokens, _, eng2 = _run_window_ocr(rem_windows, frame_map, tmp_path, prefix="sub2")
-                if eng2 and eng2 != "none":
-                    engine_name = eng2
-                win_tokens.extend(more_tokens)
-                win_tokens.sort(key=lambda item: item[0])
-                sub_band_strict = True
+        should_expand = (len(probe_valid) >= 1 and (sub_band_strict or probe_high_conf)) or (len(probe_valid) >= 2)
+        if should_expand:
+            probe_set = set(probe_pos)
+            rem_windows = [full_sub_windows[k] for k in range(len(full_sub_windows)) if k not in probe_set]
+            rem_cap = max(45, max_ocr_wins - len(probe_pos))
+            if len(rem_windows) > rem_cap:
+                keep_r = sorted({int(x) for x in np.linspace(0, len(rem_windows) - 1, rem_cap, dtype=int)})
+                rem_windows = [rem_windows[kr] for kr in keep_r]
+            rem_needed = [fi for _, _, idxs in rem_windows for fi in idxs if fi not in frame_map]
+            if rem_needed:
+                frame_map.update(extract_exact_frames(video_path, rem_needed))
+            more_tokens, _, eng2 = _run_window_ocr(rem_windows, frame_map)
+            if eng2 and eng2 != "none":
+                engine_name = eng2
+            win_tokens.extend(more_tokens)
+            win_tokens.sort(key=lambda item: item[0])
+            sub_band_strict = True
+        else:
+            log_info(f"      [OCR] 首轮 {len(first_windows)} 窗微探针未命中有效硬字幕，已短路跳过其余 {len(full_sub_windows) - len(first_windows)} 窗。")
+            win_tokens = []
 
     raw_cues = _tokens_to_cues(win_tokens)
     cues = merge_duplicate_cues(raw_cues)
@@ -3410,10 +3652,6 @@ def plan_visual_digest(
                 if preset.audio_guided and audio_peaks_in(audio, metrics[i].timestamp, metrics[j].timestamp):
                     energy *= 1.30
                     tags.append("音频波峰")
-                max_qsim = max((metrics[k].query_sim for k in range(i, j + 1)), default=0.0)
-                if max_qsim > 0.55:
-                    energy *= 1.0 + 0.6 * max_qsim
-                    tags.append("语义相关")
                 burst_ranges.append((i, j, energy, " + ".join(tags)))
             i = j + 1
         else:
@@ -3464,7 +3702,7 @@ def plan_visual_digest(
             if local_visual_diff(metrics[prev_k], metrics[k]) >= 0.055:
                 scene_cut_mask[k] = True
 
-    for bi, (s_i, e_i, _, reason) in enumerate(selected_bursts):
+    for bi, (s_i, e_i, b_energy, reason) in enumerate(selected_bursts):
         left_limit = 0
         for k in range(s_i, 0, -1):
             if scene_cut_mask[k] or covered_mask[k - 1]:
@@ -3511,6 +3749,8 @@ def plan_visual_digest(
                 roi_boxes=[m.motion_bbox for m in chosen],
                 description=f"时序动作拼图 ({rows}×{cols}，共 {len(chosen)} 帧)",
                 trigger_reason=reason,
+                priority_score=round(max(2.5, 2.0 + math.log1p(max(0.0, float(b_energy)) * 20.0)), 3),
+                high_detail=True,
             )
         )
 
@@ -3569,17 +3809,20 @@ def plan_visual_digest(
             rep_solid = _is_solid_card(rep)
             for prev_it, prev_m, prev_sid in seen_pool:
                 if hist_distance(rep.hist, prev_m.hist) < preset.dedup_threshold:
+                    ldiff = local_visual_diff(rep, prev_m)
                     if cur_shot_id != prev_sid:
-                        # 纯黑/纯白高占比文字卡/对比图或 slides 同模板翻页，额外校验局部像素差
+                        # 跨镜头去重统一校验局部像素差，防止切回同背景时误杀新道具/新板书/新文字卡
                         if preset.name == "slides":
-                            if local_visual_diff(rep, prev_m) >= 0.045:
+                            if ldiff >= 0.045:
                                 continue
                         elif rep_solid or _is_solid_card(prev_m):
-                            if local_visual_diff(rep, prev_m) >= 0.085:
+                            if ldiff >= 0.085:
                                 continue
+                        elif ldiff >= 0.115:
+                            continue
                         matched_item = prev_it
                         break
-                    if local_visual_diff(rep, prev_m) < 0.045:
+                    if ldiff < 0.045:
                         matched_item = prev_it
                         break
 
@@ -3600,24 +3843,25 @@ def plan_visual_digest(
 
         weight = shot_dur + 0.8
         tags: List[str] = []
+        has_q_or_kw = False
+        ov_cues: List[SubtitleCue] = []
         if preset.subtitle_guided and cues:
-            ov = cues_overlapping(cues, metrics[s_i].timestamp, metrics[e_i].timestamp)
-            qhits = sorted({q for c in ov for q in c.query_hits})
-            kws = sorted({kw for c in ov for kw in c.matched_keywords})
+            ov_cues = cues_overlapping(cues, metrics[s_i].timestamp, metrics[e_i].timestamp)
+            qhits = sorted({q for c in ov_cues for q in c.query_hits})
+            kws = sorted({kw for c in ov_cues for kw in c.matched_keywords})
             if qhits:
                 weight += 4.5
+                has_q_or_kw = True
                 tags.append(f"提问命中（{'/'.join(qhits[:2])}）")
             elif kws:
                 weight += 2.5
+                has_q_or_kw = True
                 tags.append(f"字幕关键词（{'/'.join(kws[:2])}）")
         if preset.audio_guided and audio_peaks_in(audio, metrics[s_i].timestamp, metrics[e_i].timestamp):
             weight += 1.4
             tags.append("音频波峰")
-        max_qsim = max((m.query_sim for m in shot_metrics), default=0.0)
-        if max_qsim > 0.55:
-            weight += 3.5 * max_qsim
-            tags.append("语义相关")
 
+        is_hd_kf = bool(preset.name == "slides" or has_q_or_kw or _is_solid_card(rep))
         reason = ("重点镜头 + " + " + ".join(tags)) if tags else "独立镜头高清定场帧"
         item = DigestItem(
             kind="keyframe",
@@ -3626,8 +3870,10 @@ def plan_visual_digest(
             frame_indices=[rep.frame_idx],
             timestamps=[rep.timestamp],
             anchor_hist=rep.hist,
-            description="高清重点单帧（保留文字与微细节）",
+            description="高清重点单帧（保留文字与微细节）" if is_hd_kf else "定场单帧（Tile-Aware 768px 紧凑版）",
             trigger_reason=reason,
+            priority_score=round(float(weight), 3),
+            high_detail=is_hd_kf,
         )
         seen_pool.append((item, rep, cur_shot_id))
         unique_candidates.append((weight, item, rep))
@@ -3665,6 +3911,8 @@ def plan_visual_digest(
                 anchor_hist=rep.hist,
                 description="字幕锚点高清帧",
                 trigger_reason=reason,
+                priority_score=round(float(w_sc), 3),
+                high_detail=True,
             )
             seen_pool.append((item, rep, -1))
             unique_candidates.append((w_sc, item, rep))
@@ -3738,8 +3986,10 @@ def plan_visual_digest(
             frame_indices=[cand_m.frame_idx],
             timestamps=[cand_m.timestamp],
             anchor_hist=cand_m.hist,
-            description="高清重点单帧（补齐空窗细节）",
+            description="定场单帧（补齐空窗细节）",
             trigger_reason=gap_reason,
+            priority_score=1.2,
+            high_detail=bool(preset.name == "slides"),
         )
         unique_candidates.append((1.2, item, cand_m))
         selected_metric_refs.append(cand_m)
@@ -3820,15 +4070,222 @@ def draw_badge_on_bgr(
     return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
 
 
+def parse_crop_box(spec: str) -> Tuple[float, float, float, float]:
+    """解析 --zoom-crop 归一化裁剪框 'x1,y1,x2,y2'（范围 [0, 1]，宽高均 >= 0.05）。"""
+    parts = [p.strip() for p in str(spec or "").split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"--zoom-crop 格式应为 'x1,y1,x2,y2'（4 个 0~1 小数），当前为: {spec!r}")
+    try:
+        x1, y1, x2, y2 = (float(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(f"--zoom-crop 包含非法数值: {spec!r}") from exc
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        raise ValueError(f"--zoom-crop 不能包含 NaN/Inf: {spec!r}")
+    if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+        raise ValueError(f"--zoom-crop 必须满足 0<=x1<x2<=1 且 0<=y1<y2<=1，当前为: {spec!r}")
+    if (x2 - x1) < 0.05 or (y2 - y1) < 0.05:
+        raise ValueError(f"--zoom-crop 宽高比例均需 >= 0.05，当前为: {spec!r}")
+    return (round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4))
+
+
+def fit_single_frame_to_tiles(
+    w: int,
+    h: int,
+    high_detail: bool = False,
+    max_single_edge: int = 1536,
+    tile_size: int = 768,
+) -> Tuple[int, int]:
+    """
+    Tile-Aware 单帧尺寸求解器（严格 math.floor 向下取整，绝不越过 768/1536 瓦片悬崖线）：
+    - 普通非文字定场帧 (high_detail=False)：严格锁入 768×768（1 瓦片 = 258 tok）；
+    - 文字/重点高细节帧 (high_detail=True)：横屏锁入 1536×768（2 瓦片），竖屏锁入 768×1536（2 瓦片），
+      接近正方形锁入 1536×1536（仅缩小不放大）。
+    """
+    w = max(1, int(w))
+    h = max(1, int(h))
+    if not high_detail or max_single_edge <= tile_size:
+        cap = min(tile_size, max(64, int(max_single_edge)))
+        max_w, max_h = cap, cap
+    else:
+        cap = min(tile_size * 2, max(tile_size, int(max_single_edge)))
+        ratio = h / float(w)
+        if ratio <= 0.68:
+            max_w, max_h = cap, tile_size
+        elif ratio >= 1.47:
+            max_w, max_h = tile_size, cap
+        else:
+            max_w, max_h = cap, cap
+
+    scale = min(1.0, max_w / float(w), max_h / float(h))
+    nw = max(1, min(max_w, int(math.floor(w * scale))))
+    nh = max(1, min(max_h, int(math.floor(h * scale))))
+    return nw, nh
+
+
+def solve_tile_aware_canvas(
+    w0: int,
+    h0: int,
+    rows: int,
+    cols: int,
+    gap: int = 4,
+    max_edge: int = 1536,
+    tile_size: int = 768,
+) -> Tuple[int, int, int, int]:
+    """
+    Tile-Aware 拼图/接触表反向画布求解器（无独立 48px 装饰顶栏，严格 math.floor 防越界）：
+    - 黄金公倍数 768 / 1536 同时对齐 Gemini (2×768)、OpenAI (3×512) 与 Claude (<=1568)。
+    - 横屏宽画布 (raw_ratio <= 0.65) 锁入 1536×768（2 瓦片 = 516 tok，较旧版 6 瓦片立省 66.7%）；
+    - 极窄高画布 (raw_ratio >= 1.55) 锁入 768×1536（2 瓦片 = 516 tok）；
+    - 其余布局（如 3×2 横屏、2×4 竖屏）锁入 1536×1536（4 瓦片 = 1,032 tok）。
+    返回 (cell_w, cell_h, canvas_w, canvas_h)。
+    """
+    w0 = max(1, int(w0))
+    h0 = max(1, int(h0))
+    rows = max(1, int(rows))
+    cols = max(1, int(cols))
+    gap = max(0, int(gap))
+
+    if max_edge <= tile_size:
+        cap = max(64, int(max_edge))
+        max_w, max_h = cap, cap
+    else:
+        cap = min(tile_size * 2, max(tile_size, int(max_edge)))
+        raw_ratio = (rows * h0) / max(1.0, float(cols * w0))
+        if raw_ratio <= 0.65:
+            max_w, max_h = cap, tile_size
+        elif raw_ratio >= 1.55:
+            max_w, max_h = tile_size, cap
+        else:
+            max_w, max_h = cap, cap
+
+    avail_w = max(cols * 16, max_w - (cols + 1) * gap)
+    avail_h = max(rows * 16, max_h - (rows + 1) * gap)
+    scale = min(1.0, avail_w / float(cols * w0), avail_h / float(rows * h0))
+    cell_w = max(16, int(math.floor(w0 * scale)))
+    cell_h = max(16, int(math.floor(h0 * scale)))
+    canvas_w = cols * cell_w + (cols + 1) * gap
+    canvas_h = rows * cell_h + (rows + 1) * gap
+    if canvas_w > max_w:
+        cell_w = max(16, cell_w - int(math.ceil((canvas_w - max_w) / float(cols))))
+        canvas_w = cols * cell_w + (cols + 1) * gap
+    if canvas_h > max_h:
+        cell_h = max(16, cell_h - int(math.ceil((canvas_h - max_h) / float(rows))))
+        canvas_h = rows * cell_h + (rows + 1) * gap
+    return cell_w, cell_h, canvas_w, canvas_h
+
+
+def _estimate_item_tile768_tokens(
+    it: DigestItem,
+    vw: int,
+    vh: int,
+    max_single_edge: int = 1536,
+    max_grid_edge: int = 1536,
+) -> int:
+    """预估单个 DigestItem 渲染后的 Gemini 768 瓦片视觉 Token 数。"""
+    if it.kind == "keyframe":
+        nw, nh = fit_single_frame_to_tiles(vw, vh, high_detail=it.high_detail, max_single_edge=max_single_edge)
+        return _tile_tokens(nw, nh, tile_size=768, tok_per_tile=258)
+    if it.kind == "grid":
+        cnt = max(1, len(it.frame_indices))
+        rows = it.grid_rows or 2
+        cols = it.grid_cols or int(math.ceil(cnt / float(rows)))
+        _, _, cw, ch = solve_tile_aware_canvas(vw, vh, rows, cols, gap=4, max_edge=max_grid_edge)
+        return _tile_tokens(cw, ch, tile_size=768, tok_per_tile=258)
+    return 0
+
+
+def apply_visual_token_budget(
+    items: List[DigestItem],
+    vw: int,
+    vh: int,
+    token_budget: int,
+    max_single_edge: int = 1536,
+    max_grid_edge: int = 1536,
+    force_high_detail: bool = False,
+) -> Tuple[List[DigestItem], dict]:
+    """
+    基于 768 瓦片视觉 Token 预算的贪心背包控制：
+    1. 若未超预算，原样保留；
+    2. 超预算时先将低优先级 high_detail keyframe 降档为 768px（1 瓦片）；
+    3. 仍超预算时按 priority_score / cost_tokens 性价比挑选最高价值图项（至少保留 1 张），保持时间有序。
+    """
+    budget = max(258, int(token_budget))
+    renderable = [it for it in items if it.kind in ("keyframe", "grid")]
+    revisits = [it for it in items if it.kind == "revisit"]
+    if not renderable:
+        return items, {"budget": budget, "estimated_visual_tokens": 0, "dropped_count": 0, "downgraded_count": 0}
+
+    def _total_cost(seq: Sequence[DigestItem]) -> int:
+        return sum(_estimate_item_tile768_tokens(it, vw, vh, max_single_edge, max_grid_edge) for it in seq)
+
+    initial_cost = _total_cost(renderable)
+    downgraded = 0
+    if initial_cost > budget and not force_high_detail:
+        # 优先降档优先级较低的高细节单帧（516 -> 258 tok）
+        hd_kfs = sorted(
+            [it for it in renderable if it.kind == "keyframe" and it.high_detail],
+            key=lambda it: it.priority_score,
+        )
+        for it in hd_kfs:
+            if _total_cost(renderable) <= budget:
+                break
+            it.high_detail = False
+            downgraded += 1
+
+    if _total_cost(renderable) <= budget:
+        final_cost = _total_cost(renderable)
+        return items, {
+            "budget": budget,
+            "initial_visual_tokens": initial_cost,
+            "estimated_visual_tokens": final_cost,
+            "dropped_count": 0,
+            "downgraded_count": downgraded,
+        }
+
+    # 按性价比（priority_score / tokens）贪心装包，保底保留 1 张最高分项
+    scored = []
+    for it in renderable:
+        cost = max(258, _estimate_item_tile768_tokens(it, vw, vh, max_single_edge, max_grid_edge))
+        ratio = max(0.05, float(it.priority_score)) / (cost / 258.0)
+        scored.append((ratio, float(it.priority_score), cost, it))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+    kept: List[DigestItem] = []
+    used = 0
+    for _, _, cost, it in scored:
+        if used + cost <= budget:
+            kept.append(it)
+            used += cost
+    if not kept:
+        # 预算极紧时保留优先级最高的 1 项
+        best_it = max(renderable, key=lambda it: it.priority_score)
+        if best_it.kind == "keyframe":
+            best_it.high_detail = False
+        kept = [best_it]
+        used = _estimate_item_tile768_tokens(best_it, vw, vh, max_single_edge, max_grid_edge)
+
+    dropped = len(renderable) - len(kept)
+    out = kept + revisits
+    out.sort(key=lambda it: it.start_time)
+    return out, {
+        "budget": budget,
+        "initial_visual_tokens": initial_cost,
+        "estimated_visual_tokens": used,
+        "dropped_count": dropped,
+        "downgraded_count": downgraded,
+    }
+
+
 def render_digest_images(
     video_path: Path,
     items: List[DigestItem],
     images_dir: Path,
-    max_single_edge: int = 1280,
-    max_grid_edge: int = 1600,
+    max_single_edge: int = 1536,
+    max_grid_edge: int = 1536,
     highlight_roi: bool = True,
     dedup_ref_max_dist: float = 0.22,
     prefetched_frames: Optional[Dict[int, np.ndarray]] = None,
+    force_high_detail_keyframes: bool = False,
 ) -> List[DigestItem]:
     images_dir.mkdir(parents=True, exist_ok=True)
     renderable = [it for it in items if it.kind in ("keyframe", "grid")]
@@ -3861,9 +4318,10 @@ def render_digest_images(
         if it.kind == "keyframe":
             raw = frames[0]
             h, w = raw.shape[:2]
-            if max(h, w) > max_single_edge:
-                scale = max_single_edge / max(h, w)
-                raw = cv2.resize(raw, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+            use_hd = bool(force_high_detail_keyframes or it.high_detail)
+            nw, nh = fit_single_frame_to_tiles(w, h, high_detail=use_hd, max_single_edge=max_single_edge)
+            if nw < w or nh < h:
+                raw = cv2.resize(raw, (nw, nh), interpolation=cv2.INTER_AREA)
             fname = f"{seq_no:02d}_keyframe_{safe_ts_slug(it.start_time)}.jpg"
             imwrite_unicode(images_dir / fname, draw_badge_on_bgr(raw, f"重点帧 | {format_timestamp(it.start_time)}"), quality=92)
             it.image_filename = fname
@@ -3876,27 +4334,16 @@ def render_digest_images(
             count = len(frames)
             rows = it.grid_rows or 2
             cols = it.grid_cols or int(math.ceil(count / rows))
+            # 裁掉全空尾行（如 --zoom-frames 2 选中 2x2 布局时自动收缩为 1x2，避免底部大片黑边浪费瓦片）
+            rows = max(1, min(rows, int(math.ceil(count / float(max(1, cols))))))
+            it.grid_rows = rows
+            it.grid_cols = cols
             h0, w0 = frames[0].shape[:2]
-            gap, header_h = 6, 46
-            scale = min(
-                1.0,
-                (max_grid_edge - (cols + 1) * gap) / max(1, cols * w0),
-                (max_grid_edge - header_h - (rows + 1) * gap) / max(1, rows * h0),
+            gap = 4
+            cell_w, cell_h, canvas_w, canvas_h = solve_tile_aware_canvas(
+                w0, h0, rows, cols, gap=gap, max_edge=max_grid_edge
             )
-            cell_w, cell_h = max(180, int(round(w0 * scale))), max(140, int(round(h0 * scale)))
-            canvas_w = cols * cell_w + (cols + 1) * gap
-            canvas_h = header_h + rows * cell_h + (rows + 1) * gap
             canvas = np.full((canvas_h, canvas_w, 3), 22, dtype=np.uint8)
-
-            pil_hdr = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
-            draw_hdr = ImageDraw.Draw(pil_hdr)
-            hdr_font = load_cjk_font(max(16, min(22, int(canvas_w * 0.017))))
-            title = (
-                f"时序动作拼图 ({rows}×{cols}，按 #1→#{count} 从左到右、从上到下阅读) | "
-                f"{format_timestamp(it.start_time)} ~ {format_timestamp(it.end_time)}"
-            )
-            draw_hdr.text((12, 11), title, font=hdr_font, fill=(255, 225, 100))
-            canvas = cv2.cvtColor(np.array(pil_hdr), cv2.COLOR_RGB2BGR)
 
             for k, frm in enumerate(frames):
                 r, c = divmod(k, cols)
@@ -3905,7 +4352,7 @@ def render_digest_images(
                 resized = cv2.resize(frm, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
                 roi = it.roi_boxes[k] if (highlight_roi and it.roi_boxes and k < len(it.roi_boxes)) else None
                 cell_img = draw_badge_on_bgr(resized, f"#{k + 1}  {format_timestamp(it.timestamps[k])}", roi_norm=roi)
-                y1, x1 = header_h + gap + r * (cell_h + gap), gap + c * (cell_w + gap)
+                y1, x1 = gap + r * (cell_h + gap), gap + c * (cell_w + gap)
                 canvas[y1:y1 + cell_h, x1:x1 + cell_w] = cell_img
 
             fname = f"{seq_no:02d}_grid{rows}x{cols}_{safe_ts_slug(it.start_time)}-{safe_ts_slug(it.end_time)}.jpg"
@@ -3923,10 +4370,11 @@ def render_contact_sheet(
     out_path: Path,
     header_title: str,
     is_vertical: bool = False,
-    max_canvas_edge: int = 1920,
+    max_canvas_edge: int = 1536,
     prefetched_frames: Optional[Dict[int, np.ndarray]] = None,
 ) -> Optional[Path]:
-    """将若干 (frame_idx, badge_label) 渲染为高信息密度总览接触表 (Contact Sheet)。"""
+    """将若干 (frame_idx, badge_label) 渲染为 Tile-Aware 无顶栏高信息密度总览接触表 (Contact Sheet)。"""
+    _ = header_title  # 标题信息保留在 Markdown 清单中，释放顶栏像素避免越过 768px 瓦片线
     if not entries:
         return None
     needed = [fi for fi, _ in entries]
@@ -3949,23 +4397,11 @@ def render_contact_sheet(
     rows = max(1, int(math.ceil(count / max(1, cols))))
 
     h0, w0 = valid[0][0].shape[:2]
-    gap, header_h = 6, 48
-    scale = min(
-        1.0,
-        (max_canvas_edge - (cols + 1) * gap) / max(1, cols * w0),
-        (max_canvas_edge - header_h - (rows + 1) * gap) / max(1, rows * h0),
+    gap = 4
+    cell_w, cell_h, canvas_w, canvas_h = solve_tile_aware_canvas(
+        w0, h0, rows, cols, gap=gap, max_edge=max_canvas_edge
     )
-    cell_w = max(140, int(round(w0 * scale)))
-    cell_h = max(100, int(round(h0 * scale)))
-    canvas_w = cols * cell_w + (cols + 1) * gap
-    canvas_h = header_h + rows * cell_h + (rows + 1) * gap
     canvas = np.full((canvas_h, canvas_w, 3), 20, dtype=np.uint8)
-
-    pil_hdr = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
-    draw_hdr = ImageDraw.Draw(pil_hdr)
-    hdr_font = load_cjk_font(max(16, min(22, int(canvas_w * 0.015))))
-    draw_hdr.text((12, 12), header_title, font=hdr_font, fill=(130, 225, 255))
-    canvas = cv2.cvtColor(np.array(pil_hdr), cv2.COLOR_RGB2BGR)
 
     for k, (frm, lbl) in enumerate(valid):
         r, c = divmod(k, cols)
@@ -3973,7 +4409,7 @@ def render_contact_sheet(
             break
         resized = cv2.resize(frm, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
         cell_img = draw_badge_on_bgr(resized, lbl)
-        y1 = header_h + gap + r * (cell_h + gap)
+        y1 = gap + r * (cell_h + gap)
         x1 = gap + c * (cell_w + gap)
         canvas[y1:y1 + cell_h, x1:x1 + cell_w] = cell_img
 
@@ -4337,6 +4773,8 @@ def build_index_overview_markdown(
     asr_hint: str = "",
     token_savings: Optional[dict] = None,
     subtitles_srt_path: str = "",
+    inline_all_subs: bool = False,
+    max_inline_subs: int = 120,
 ) -> str:
     """生成长视频分层索引模式 (--mode index) 的总览导读文档（含下钻命令）。"""
     dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
@@ -4392,15 +4830,61 @@ def build_index_overview_markdown(
         cmd = f"`--range {format_timestamp(ch.start_sec, False)} {format_timestamp(ch.end_sec, False)} --mode digest`"
         lines.append(f"| **Ch{ch.chapter_id}**{mark} | {ts_span} | {loc} | {stat} | {sum_txt} | {cmd} |")
 
-    lines.extend(["", f"## 三、完整字幕骨架（来源：{subtitle_source}）"])
-    if cues:
+    subs_folded = (not inline_all_subs) and (len(cues) > max_inline_subs)
+    if subs_folded:
+        lines.extend([
+            "",
+            f"## 三、精选字幕锚点骨架（已自动折叠：共 **{len(cues)}** 条完整字幕保存在 `{Path(subtitles_srt_path).name if subtitles_srt_path else 'subtitles.srt'}`）",
+            f"> 为防止超长视频首层文本 Token 爆炸，默认仅内联提问命中 🎯 / 高亮关键词 ★ 与各章首尾锚点句；如需展开全量字幕请读取 `{subtitles_srt_path or 'subtitles.srt'}` 或加 `--inline-all-subs`。",
+        ])
+        picked_ids: set[int] = set()
+        # 1) 优先全部 query 命中句
+        for ci, c in enumerate(cues):
+            if c.query_hits:
+                picked_ids.add(ci)
+        # 2) 每章首句与尾句各保留 1 条锚点
+        for ch in chapters:
+            ch_idxs = [ci for ci, c in enumerate(cues) if min(c.end, ch.end_sec) - max(c.start, ch.start_sec) >= 0.15]
+            if ch_idxs:
+                picked_ids.add(ch_idxs[0])
+                picked_ids.add(ch_idxs[-1])
+        # 3) 补入高亮关键词句（总上限 80 条）
+        hl_idxs = [ci for ci, c in enumerate(cues) if c.is_highlight and ci not in picked_ids]
+        if len(hl_idxs) > 45:
+            hl_idxs = [hl_idxs[int(k)] for k in np.linspace(0, len(hl_idxs) - 1, 45, dtype=int)]
+        for ci in hl_idxs:
+            if len(picked_ids) >= 80:
+                break
+            picked_ids.add(ci)
+        # 4) 若高亮与章节首尾不足 28 条，适度均匀补采骨架句（避免过密插省略行反增 Token）
+        if len(picked_ids) < 28:
+            for k in np.linspace(0, len(cues) - 1, 24, dtype=int):
+                picked_ids.add(int(k))
+                if len(picked_ids) >= 32:
+                    break
+        shown_idxs = sorted(picked_ids)[:80]
         lines.append("```text")
-        for c in cues:
+        prev_ci = -1
+        for ci in shown_idxs:
+            if prev_ci >= 0 and ci - prev_ci > 1:
+                lines.append(f"...(+{ci - prev_ci - 1}条)...")
+            c = cues[ci]
             mark = " 🎯" if c.query_hits else (" ★" if c.is_highlight else "")
             lines.append(f"[{format_timestamp(c.start, False)} - {format_timestamp(c.end, False)}] {c.text}{mark}")
+            prev_ci = ci
+        if prev_ci >= 0 and prev_ci < len(cues) - 1:
+            lines.append(f"...(+{len(cues) - 1 - prev_ci}条)...")
         lines.append("```")
     else:
-        lines.append(f"_（{subtitle_source}）_" + (f"  \n> 提示：{asr_hint}" if asr_hint else ""))
+        lines.extend(["", f"## 三、完整字幕骨架（来源：{subtitle_source}）"])
+        if cues:
+            lines.append("```text")
+            for c in cues:
+                mark = " 🎯" if c.query_hits else (" ★" if c.is_highlight else "")
+                lines.append(f"[{format_timestamp(c.start, False)} - {format_timestamp(c.end, False)}] {c.text}{mark}")
+            lines.append("```")
+        else:
+            lines.append(f"_（{subtitle_source}）_" + (f"  \n> 提示：{asr_hint}" if asr_hint else ""))
 
     if ocr_ref_cues:
         lines.extend([
@@ -4434,10 +4918,15 @@ def export_zoom_clip(
     end_sec: float,
     num_frames: int = 8,
     save_raw_frames: bool = False,
+    crop_box: Optional[Tuple[float, float, float, float]] = None,
 ) -> dict:
     if start_sec > end_sec:
         start_sec, end_sec = end_sec, start_sec
     num_frames = max(1, min(36, int(num_frames)))
+    if crop_box is not None:
+        cx1, cy1, cx2, cy2 = (float(v) for v in crop_box)
+        if not (0.0 <= cx1 < cx2 <= 1.0 and 0.0 <= cy1 < cy2 <= 1.0 and (cx2 - cx1) >= 0.05 and (cy2 - cy1) >= 0.05):
+            raise ValueError(f"crop_box 无效: {crop_box}")
 
     meta = probe_video_meta(video_path)
     fps = meta["native_fps"]
@@ -4453,7 +4942,12 @@ def export_zoom_clip(
         s_idx = int(round(s_t * fps))
         e_idx = max(s_idx, int(round(e_t * fps)))
 
-    zoom_dir = output_dir / f"zoom_{safe_ts_slug(s_t)}-{safe_ts_slug(e_t)}"
+    crop_tag = (
+        f"_crop_{int(round(crop_box[0]*100))}-{int(round(crop_box[1]*100))}-{int(round(crop_box[2]*100))}-{int(round(crop_box[3]*100))}"
+        if crop_box is not None
+        else ""
+    )
+    zoom_dir = output_dir / f"zoom_{safe_ts_slug(s_t)}-{safe_ts_slug(e_t)}{crop_tag}"
     zoom_dir.mkdir(parents=True, exist_ok=True)
 
     all_range = list(range(s_idx, e_idx + 1))
@@ -4471,6 +4965,21 @@ def export_zoom_clip(
             all_range = [last_fi]
     if not frame_map:
         raise RuntimeError(f"无法在区间 [{s_t:.2f}s, {e_t:.2f}s] 内解码出任何帧: {video_path}")
+
+    crop_px_info: Optional[List[int]] = None
+    if crop_box is not None:
+        cx1, cy1, cx2, cy2 = crop_box
+        cropped_map: Dict[int, np.ndarray] = {}
+        for fi, frm in frame_map.items():
+            fh, fw = frm.shape[:2]
+            px1 = max(0, min(fw - 2, int(round(cx1 * fw))))
+            py1 = max(0, min(fh - 2, int(round(cy1 * fh))))
+            px2 = max(px1 + 2, min(fw, int(round(cx2 * fw))))
+            py2 = max(py1 + 2, min(fh, int(round(cy2 * fh))))
+            cropped_map[fi] = np.ascontiguousarray(frm[py1:py2, px1:px2])
+            if crop_px_info is None:
+                crop_px_info = [px1, py1, px2, py2]
+        frame_map = cropped_map
 
     valid_range = [fi for fi in all_range if fi in frame_map]
     bins = np.array_split(valid_range, min(num_frames, max(1, len(valid_range))))
@@ -4494,8 +5003,8 @@ def export_zoom_clip(
             saved_paths.append(str(zoom_dir / fn))
 
     sample_h, sample_w = frame_map[chosen_idx[0]].shape[:2]
-    w_eff = meta["width"] or sample_w
-    h_eff = meta["height"] or sample_h
+    w_eff = sample_w if crop_box is not None else (meta["width"] or sample_w)
+    h_eff = sample_h if crop_box is not None else (meta["height"] or sample_h)
     if len(chosen_idx) == 1:
         item = DigestItem(
             kind="keyframe",
@@ -4504,6 +5013,7 @@ def export_zoom_clip(
             frame_indices=chosen_idx,
             timestamps=[chosen_idx[0] / fps],
             description="局部放大高清单帧",
+            high_detail=True,
         )
     else:
         rows, cols = choose_optimal_grid_layout(w_eff, h_eff, len(chosen_idx), grid_spec="auto")
@@ -4516,9 +5026,13 @@ def export_zoom_clip(
             grid_rows=rows,
             grid_cols=cols,
             description="局部放大高清拼图",
+            high_detail=True,
         )
     rendered = render_digest_images(
-        video_path, [item], zoom_dir, max_grid_edge=2048, highlight_roi=False, prefetched_frames=frame_map
+        video_path, [item], zoom_dir,
+        max_single_edge=1536, max_grid_edge=1536,
+        highlight_roi=False, prefetched_frames=frame_map,
+        force_high_detail_keyframes=True,
     )
     for r in rendered:
         if r.image_filename:
@@ -4528,6 +5042,8 @@ def export_zoom_clip(
         "video": str(video_path),
         "zoom_dir": str(zoom_dir),
         "range_sec": [round(s_t, 3), round(e_t, 3)],
+        "crop_box": list(crop_box) if crop_box is not None else None,
+        "crop_px": crop_px_info,
         "frames_count": len(chosen_idx),
         "files": saved_paths,
     }
@@ -4651,6 +5167,35 @@ def _patch_tokens(w: int, h: int, patch: int = 28) -> int:
     return max(1, math.ceil(w / float(patch)) * math.ceil(h / float(patch)))
 
 
+def _openai_high_detail_tokens(w: int, h: int) -> int:
+    """OpenAI Vision detail:high 计费公式：fit 2048 -> 短边<=768 -> 85 + 170 * 512px 瓦片数。"""
+    if w <= 0 or h <= 0:
+        return 85
+    wf, hf = float(w), float(h)
+    if max(wf, hf) > 2048.0:
+        s = 2048.0 / max(wf, hf)
+        wf *= s
+        hf *= s
+    if min(wf, hf) > 768.0:
+        s = 768.0 / min(wf, hf)
+        wf *= s
+        hf *= s
+    tiles = max(1, math.ceil(wf / 512.0) * math.ceil(hf / 512.0))
+    return 85 + 170 * tiles
+
+
+def _claude_vision_tokens(w: int, h: int) -> int:
+    """Claude Vision 计费公式：长边<=1568 -> ceil(w' * h' / 750)。"""
+    if w <= 0 or h <= 0:
+        return 1
+    wf, hf = float(w), float(h)
+    if max(wf, hf) > 1568.0:
+        s = 1568.0 / max(wf, hf)
+        wf *= s
+        hf *= s
+    return max(1, int(math.ceil((wf * hf) / 750.0)))
+
+
 def estimate_vlm_token_savings(
     video_path: Path,
     video_info: dict,
@@ -4682,6 +5227,8 @@ def estimate_vlm_token_savings(
     vis_tok_flat = 0
     vis_tok_tile768 = 0
     vis_tok_patch28 = 0
+    vis_tok_openai = 0
+    vis_tok_claude = 0
     valid_imgs = 0
     for p in image_paths:
         pp = Path(p)
@@ -4702,6 +5249,8 @@ def estimate_vlm_token_savings(
         vis_tok_flat += 258
         vis_tok_tile768 += _tile_tokens(im_w, im_h, tile_size=768, tok_per_tile=258)
         vis_tok_patch28 += _patch_tokens(im_w, im_h, patch=28)
+        vis_tok_openai += _openai_high_detail_tokens(im_w, im_h)
+        vis_tok_claude += _claude_vision_tokens(im_w, im_h)
 
     text_bytes = len(markdown_text.encode("utf-8")) if markdown_text else 0
     text_tok = _estimate_text_tokens(markdown_text)
@@ -4723,6 +5272,8 @@ def estimate_vlm_token_savings(
     aud_tok = int(round(eff_span * 32.0)) if has_audio else 0
     base_gemini_1fps = fps1_frames * 258 + aud_tok
     base_patch28_1fps = fps1_frames * _patch_tokens(vw, vh, patch=28) + aud_tok
+    base_openai_1fps = fps1_frames * _openai_high_detail_tokens(vw, vh) + aud_tok
+    base_claude_1fps = fps1_frames * _claude_vision_tokens(vw, vh) + aud_tok
 
     def _model_row(base_t: int, vis_t: int, txt_t: int) -> dict:
         tot_t = vis_t + txt_t
@@ -4769,9 +5320,11 @@ def estimate_vlm_token_savings(
         "token_models": {
             "gemini_1fps_flat": _model_row(base_gemini_1fps, vis_tok_flat, text_tok),
             "gemini_1fps_tile768": _model_row(base_gemini_1fps, vis_tok_tile768, text_tok),
+            "openai_high_512": _model_row(base_openai_1fps, vis_tok_openai, text_tok),
+            "claude_vision": _model_row(base_claude_1fps, vis_tok_claude, text_tok),
             "patch_28x28": _model_row(base_patch28_1fps, vis_tok_patch28, text_tok),
         },
-        "note": "体积/帧数/像素为实测值；Token 为估算值（原生 1 FPS 按 258 vis + 32 aud/s，瓦片按 768x768，文本按中文 0.8 / 其余 0.3 tok）。负值表示极短视频导出高清 JPEG 后略增。",
+        "note": "体积/帧数/像素为实测值；Token 为估算值（1 FPS 基线含 32 aud/s；Gemini 768 瓦片=258/片，OpenAI high=85+170×512片，Claude=ceil(w'h'/750)，Qwen 28×28 块；文本中文 0.8/其余 0.3 tok）。",
     }
 
 
@@ -4893,29 +5446,41 @@ def save_optimization_comparison_chart(
 
         # 3. Multi-model Token comparison
         ax3 = fig.add_subplot(gs[1, 0])
-        _style(ax3, "3. 三种 VLM 口径 Token 估算 (千 tok)", "对比原生 1 FPS+音轨 vs 预处理（视觉+字幕文本）")
-        m_labels = ["Gemini\n单图 258", "Gemini\n768 瓦片", "Qwen-VL\n28x28 块"]
-        base_vals = [tm_flat["baseline_tokens"] / 1000.0, tm_tile["baseline_tokens"] / 1000.0, tm_p28["baseline_tokens"] / 1000.0]
-        dig_vis = [tm_flat["digest_visual_tokens"] / 1000.0, tm_tile["digest_visual_tokens"] / 1000.0, tm_p28["digest_visual_tokens"] / 1000.0]
-        dig_txt = [tm_flat["digest_text_tokens"] / 1000.0, tm_tile["digest_text_tokens"] / 1000.0, tm_p28["digest_text_tokens"] / 1000.0]
-        xm = np.arange(3)
-        wb = 0.34
+        tm_oai = tm.get("openai_high_512")
+        tm_cld = tm.get("claude_vision")
+        m_items = [
+            ("Gemini\n单图258", tm_flat),
+            ("Gemini\n768瓦片", tm_tile),
+        ]
+        if tm_oai:
+            m_items.append(("OpenAI\nHigh512", tm_oai))
+        if tm_cld:
+            m_items.append(("Claude\nVision", tm_cld))
+        m_items.append(("Qwen-VL\n28x28", tm_p28))
+        _style(ax3, f"3. {len(m_items)} 种 VLM 口径 Token 估算 (千 tok)", "对比原生 1 FPS+音轨 vs 预处理（视觉+字幕文本）")
+        m_labels = [lbl for lbl, _ in m_items]
+        base_vals = [row["baseline_tokens"] / 1000.0 for _, row in m_items]
+        dig_vis = [row["digest_visual_tokens"] / 1000.0 for _, row in m_items]
+        dig_txt = [row["digest_text_tokens"] / 1000.0 for _, row in m_items]
+        n_m = len(m_items)
+        xm = np.arange(n_m)
+        wb = 0.36 if n_m <= 3 else 0.38
         ax3.grid(axis="x", visible=False)
         ax3.grid(axis="y", color="#334155", linestyle="--", linewidth=0.6, alpha=0.65)
         ax3.bar(xm - wb / 2, base_vals, wb, color="#ef4444", label="原生 1 FPS + 音轨")
         ax3.bar(xm + wb / 2, dig_vis, wb, color="#8b5cf6", label="预处理 · 视觉")
         ax3.bar(xm + wb / 2, dig_txt, wb, bottom=dig_vis, color="#06b6d4", label="预处理 · 文本/字幕")
         ymax3 = max(max(base_vals), max(v + t for v, t in zip(dig_vis, dig_txt)), 0.1)
-        ax3.set_ylim(0, ymax3 * 1.32)
+        ax3.set_ylim(0, ymax3 * 1.36)
         ax3.set_xticks(xm)
-        ax3.set_xticklabels(m_labels)
+        ax3.set_xticklabels(m_labels, fontsize=7.8 if n_m >= 5 else 8.8)
         ax3.set_ylabel("估算 Token (k)", color="#94a3b8", fontsize=8.6)
-        for i in range(3):
+        for i in range(n_m):
             dt = dig_vis[i] + dig_txt[i]
-            sp = [tm_flat["saved_pct"], tm_tile["saved_pct"], tm_p28["saved_pct"]][i]
-            ax3.text(xm[i] - wb / 2, base_vals[i] + ymax3 * 0.02, f"{base_vals[i]:.1f}k", ha="center", fontsize=7.6, color="#fca5a5", fontweight="bold")
-            ax3.text(xm[i] + wb / 2, dt + ymax3 * 0.02, f"{dt:.1f}k\n({_fmt_delta(sp)})", ha="center", fontsize=7.2, color="#c4b5fd", fontweight="bold")
-        ax3.legend(loc="upper left", frameon=True, facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=7.5)
+            sp = m_items[i][1]["saved_pct"]
+            ax3.text(xm[i] - wb / 2, base_vals[i] + ymax3 * 0.02, f"{base_vals[i]:.0f}k" if base_vals[i] >= 100 else f"{base_vals[i]:.1f}k", ha="center", fontsize=6.6 if n_m >= 5 else 7.6, color="#fca5a5", fontweight="bold")
+            ax3.text(xm[i] + wb / 2, dt + ymax3 * 0.02, f"{dt:.1f}k\n({_fmt_delta(sp)})", ha="center", fontsize=6.2 if n_m >= 5 else 7.2, color="#c4b5fd", fontweight="bold")
+        ax3.legend(loc="upper left", ncol=3, frameon=True, facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=7.0)
 
         # 4. Total pixels
         ax4 = fig.add_subplot(gs[1, 1])
@@ -5018,16 +5583,24 @@ def build_ai_prompt_markdown(
     if token_savings:
         t_flat = token_savings["token_models"]["gemini_1fps_flat"]
         t_tile = token_savings["token_models"]["gemini_1fps_tile768"]
+        t_oai = token_savings["token_models"].get("openai_high_512")
+        t_cld = token_savings["token_models"].get("claude_vision")
         t_p28 = token_savings["token_models"]["patch_28x28"]
         raw_s = token_savings["raw"]
         dig_s = token_savings["digest"]
         def _sd(v: float) -> str:
             return f"省 {v:.1f}%" if v >= 0 else f"增 {abs(v):.1f}%"
+        extra_m = ""
+        if t_oai:
+            extra_m += f" | OpenAI512 `~{t_oai['digest_total_tokens']:,}`（{_sd(t_oai['saved_pct'])}）"
+        if t_cld:
+            extra_m += f" | Claude `~{t_cld['digest_total_tokens']:,}`（{_sd(t_cld['saved_pct'])}）"
         lines.append(
             f"- **上下文 Token 估算**：体积 `{raw_s['mb']:.2f} → {dig_s['total_mb']:.2f} MB`"
-            f" | 单图口径 `~{t_flat['baseline_tokens']:,} → ~{t_flat['digest_total_tokens']:,}`（{_sd(t_flat['saved_pct'])}）"
-            f" | 768 瓦片 `~{t_tile['digest_total_tokens']:,}`（{_sd(t_tile['saved_pct'])}）"
-            f" | 28×28 块（{_sd(t_p28['saved_pct'])}）"
+            f" | Gemini单图 `~{t_flat['baseline_tokens']:,} → ~{t_flat['digest_total_tokens']:,}`（{_sd(t_flat['saved_pct'])}）"
+            f" | 768瓦片 `~{t_tile['digest_total_tokens']:,}`（{_sd(t_tile['saved_pct'])}）"
+            f"{extra_m}"
+            f" | 28×28块（{_sd(t_p28['saved_pct'])}）"
         )
     if video_info.get("outro_trimmed_at") is not None:
         lines.append(f"- **已自动跳过平台片尾页**：`{format_timestamp(video_info['outro_trimmed_at'], False)} ~ {dur}`（加 `--keep-outro` 可保留）")
@@ -5123,10 +5696,15 @@ def process_video(
     enable_contact_sheet: bool = True,
     reuse_subtitles: Optional[Path] = None,
     comparison_chart: bool = False,
+    debug_plot: bool = False,
+    token_budget: Optional[int] = None,
+    inline_all_subs: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
     if max_images is not None and max_images < 1:
         raise ValueError(f"--max-images 必须 >= 1，当前为: {max_images}")
+    if token_budget is not None and token_budget < 258:
+        raise ValueError(f"--token-budget 必须 >= 258（至少 1 个视觉瓦片），当前为: {token_budget}")
     if sample_fps is not None and (not math.isfinite(sample_fps) or sample_fps <= 0):
         raise ValueError(f"--sample-fps 必须 > 0，当前为: {sample_fps}")
 
@@ -5162,7 +5740,6 @@ def process_video(
     if images_dir.exists():
         shutil.rmtree(images_dir)
 
-    want_clip = bool(query) and bool(importlib.util.find_spec("open_clip"))
     range_note = f" | 区间 {format_timestamp(rs_val or 0.0, False)}~{format_timestamp(re_val or full_dur, False)}" if has_range else ""
     log_info(
         f"[配置] 预设: {preset.name} | {'竖屏' if meta['is_vertical'] else '横屏'} {meta['width']}x{meta['height']} "
@@ -5173,7 +5750,7 @@ def process_video(
         video_path,
         preset=preset,
         manual_sub_band=manual_sub_band,
-        keep_small_bgr=want_clip,
+        keep_small_bgr=False,
         range_start=rs_val,
         range_end=re_val,
     )
@@ -5184,9 +5761,6 @@ def process_video(
         f"      采样 {video_info['sampled_count']} 帧（跳过 {video_info['blur_count']} 帧模糊帧）"
         f"| 字幕带: {sub_band[0]:.0%}~{sub_band[1]:.0%} ({band_tag}){outro_note}{stream_tag}"
     )
-
-    if want_clip:
-        try_clip_query_scoring(metrics, query)
 
     content_start = float(video_info.get("content_start", 0.0))
     content_end = float(video_info.get("content_duration", 0.0))
@@ -5304,7 +5878,8 @@ def process_video(
         if need_asr_augment:
             log_info(f"      [字幕协同] 检测到高发声视频硬字幕 OCR 仅覆盖 {len(hard_cues_raw)} 条，自动启用本地 ASR 补全并保留 OCR 参考 ...")
         asr_cues, asr_src = try_local_asr(
-            tmp_wav, max_time=content_end, lang=asr_lang, device=device, asr_model=asr_model, time_offset=audio_offset
+            tmp_wav, max_time=content_end, lang=asr_lang, device=device, asr_model=asr_model,
+            time_offset=audio_offset, enable_vad_gate=(asr_mode != "force"),
         )
         if asr_cues:
             if hard_cues_raw:
@@ -5380,8 +5955,13 @@ def process_video(
             if saved is not None:
                 sheet_files.append(s_name)
 
-        log_info("[4/4] 生成 chapters.json、overview.md 与声画诊断曲线图 ...")
-        save_diagnostic_plot(metrics, [], cues, audio, preset, output_dir / "motion_curve.png", chapters=chapters)
+        log_info("[4/4] 生成 chapters.json 与 overview.md" + ("（+ 声画诊断图）" if debug_plot else "") + " ...")
+        diag_plot_str = ""
+        if debug_plot:
+            dp_path = output_dir / "motion_curve.png"
+            save_diagnostic_plot(metrics, [], cues, audio, preset, dp_path, chapters=chapters)
+            if dp_path.exists():
+                diag_plot_str = str(dp_path)
         chapters_payload = [
             {
                 **dataclasses.asdict(ch),
@@ -5401,7 +5981,7 @@ def process_video(
 
         overview_md_draft = build_index_overview_markdown(
             video_path, video_info, preset, chapters, sheet_files, cues, sub_source, ocr_ref_cues, audio,
-            query=query, asr_hint=asr_hint, subtitles_srt_path=subtitles_srt_str,
+            query=query, asr_hint=asr_hint, subtitles_srt_path=subtitles_srt_str, inline_all_subs=inline_all_subs,
         )
         token_savings = estimate_vlm_token_savings(
             video_path, video_info, [images_dir / fn for fn in sheet_files],
@@ -5410,6 +5990,7 @@ def process_video(
         overview_md = build_index_overview_markdown(
             video_path, video_info, preset, chapters, sheet_files, cues, sub_source, ocr_ref_cues, audio,
             query=query, asr_hint=asr_hint, token_savings=token_savings, subtitles_srt_path=subtitles_srt_str,
+            inline_all_subs=inline_all_subs,
         )
         overview_path = output_dir / "overview.md"
         overview_path.write_text(overview_md, encoding="utf-8")
@@ -5476,11 +6057,12 @@ def process_video(
             "subtitle_source": sub_source,
             "asr_hint": asr_hint,
             "token_savings": token_savings,
+            "subtitles_folded": bool((not inline_all_subs) and len(cues) > 120),
             "comparison_chart": comp_chart_path_str,
             "elapsed_sec": elapsed_sec,
             "output_dir": str(output_dir),
             "prompt_markdown": str(prompt_path),
-            "diagnostic_plot": str(output_dir / "motion_curve.png"),
+            "diagnostic_plot": diag_plot_str,
         }
         (output_dir / "manifest.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         return summary
@@ -5504,23 +6086,50 @@ def process_video(
         metrics, video_info, cues=cues, audio=audio, preset=preset,
         max_images=effective_max_images, grid_spec=preset.grid_spec,
     )
+    budget_report: Optional[dict] = None
+    skip_cs_for_budget = False
+    if token_budget is not None:
+        planned, budget_report = apply_visual_token_budget(
+            planned,
+            vw=int(video_info.get("width") or 1280),
+            vh=int(video_info.get("height") or 720),
+            token_budget=token_budget,
+            force_high_detail=(preset.name == "slides"),
+        )
+        if budget_report["estimated_visual_tokens"] + 516 > token_budget:
+            skip_cs_for_budget = True
+        if budget_report.get("dropped_count") or budget_report.get("downgraded_count"):
+            log_info(
+                f"      [Token 预算] 上限 {token_budget} tok：降档 {budget_report['downgraded_count']} 帧、"
+                f"裁剪 {budget_report['dropped_count']} 项 -> 预计视觉 {budget_report['estimated_visual_tokens']} tok"
+            )
     rendered = render_digest_images(
         video_path,
         planned,
         images_dir=images_dir,
         highlight_roi=highlight_roi,
         dedup_ref_max_dist=max(0.20, preset.dedup_threshold * 1.45),
+        force_high_detail_keyframes=(preset.name == "slides"),
     )
 
+    rendered_img_count = sum(1 for it in rendered if it.image_filename)
+    skip_cs_short_range = bool(has_range and effective_span < 180.0 and rendered_img_count >= 8)
     contact_sheet_name = ""
-    if enable_contact_sheet and preset.name != "slides":
+    if enable_contact_sheet and preset.name != "slides" and (not skip_cs_for_budget) and (not skip_cs_short_range):
         cs = build_shot_overview_sheet(video_path, metrics, video_info, preset, images_dir)
         if cs:
             contact_sheet_name = cs
             log_info(f"      [总览表] 已附加全片分镜总览接触表: {cs}")
+    elif skip_cs_short_range and enable_contact_sheet:
+        log_info(f"      [总览表] 短 --range 区间 ({effective_span:.0f}s) 已有 {rendered_img_count} 张主图，自动跳过冗余接触表省流。")
 
-    log_info("[4/4] 生成图文同步 AI 导读包与声画诊断曲线图 ...")
-    save_diagnostic_plot(metrics, rendered, cues, audio, preset, output_dir / "motion_curve.png")
+    log_info("[4/4] 生成图文同步 AI 导读包" + ("（+ 声画诊断图）" if debug_plot else "") + " ...")
+    diag_plot_str = ""
+    if debug_plot:
+        dp_path = output_dir / "motion_curve.png"
+        save_diagnostic_plot(metrics, rendered, cues, audio, preset, dp_path)
+        if dp_path.exists():
+            diag_plot_str = str(dp_path)
 
     img_items = [it for it in rendered if it.image_filename]
     img_files = [it.image_filename for it in img_items]
@@ -5608,11 +6217,12 @@ def process_video(
         "subtitle_source": sub_source,
         "asr_hint": asr_hint,
         "token_savings": token_savings,
+        "token_budget_report": budget_report,
         "comparison_chart": comp_chart_path_str,
         "elapsed_sec": elapsed_sec,
         "output_dir": str(output_dir),
         "prompt_markdown": str(prompt_path),
-        "diagnostic_plot": str(output_dir / "motion_curve.png"),
+        "diagnostic_plot": diag_plot_str,
     }
     (output_dir / "manifest.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary
@@ -5625,7 +6235,7 @@ def process_video(
 def main() -> None:
     global _LOG_TO_STDERR
     parser = argparse.ArgumentParser(
-        description="Video-AI-Digest v4.1：面向多模态大模型 / AI Agent 的智能视频浓缩、跨场景分层索引、GPU 加速字幕与 Token 优化对比工具"
+        description="Video-AI-Digest v4.2：纯本地确定性视频取证与分层检索引擎（Tile-Aware 瓦片对齐、零落盘 OCR、VAD 门控与多口径 Token 优化）"
     )
     parser.add_argument("target", nargs="?", type=str, help="输入视频路径、包含多个视频的文件夹路径，或网页链接 (http/https)")
     parser.add_argument("-o", "--output", type=Path, default=None, help="输出目录（默认 output/<视频名>）")
@@ -5634,12 +6244,15 @@ def main() -> None:
     parser.add_argument("--range", nargs=2, type=str, metavar=("START", "END"), default=None, help="仅处理指定时间区间（支持秒数、MM:SS 或 HH:MM:SS，适合长视频下钻精读）")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="推理加速设备（默认 auto：有可用 CUDA 自动加速并安全回退 CPU）")
     parser.add_argument("--max-images", type=int, default=None, help="覆盖预设的最大输出图片数")
+    parser.add_argument("--token-budget", type=int, default=None, help="视觉 Token 预算上限（按 768 瓦片口径 >=258，超限时自动降档单帧并按性价比裁剪）")
     parser.add_argument("--sample-fps", type=float, default=None, help="覆盖动态平滑计算的扫描帧率")
     parser.add_argument("--grid", type=str, default=None, choices=["auto", "2x2", "2x3", "2x4", "3x2", "3x3", "4x3"], help="覆盖动作拼图布局")
     parser.add_argument("--no-contact-sheet", action="store_true", help="关闭快剪/中长视频自动附加的全片分镜总览接触表")
     parser.add_argument("--reuse-subtitles", type=Path, default=None, help="复用已有 SRT/VTT 字幕文件或首层输出目录（--range 下钻时跳过重跑 OCR/ASR）")
+    parser.add_argument("--inline-all-subs", action="store_true", help="index 模式下强制在 overview.md 展开全部字幕（默认 >120 条自动折叠，全量留存 subtitles.srt）")
     parser.add_argument("--comparison-chart", action="store_true", help="生成原始视频 vs 预处理的多口径 Token/体积/帧数/像素对比图 optimization_comparison.png")
-    parser.add_argument("--query", type=str, default="", help="按用户问题定向加权抽帧（支持中英文关键词 + 可选 CLIP）")
+    parser.add_argument("--debug-plot", action="store_true", help="生成声画动态诊断曲线图 motion_curve.png（默认关闭以省去 ~1.2s matplotlib 冷启动耗时）")
+    parser.add_argument("--query", type=str, default="", help="按用户问题定向加权抽帧（支持中英文关键词与字幕锚点加权）")
     parser.add_argument("--subtitle-mode", type=str, default="auto", choices=["auto", "sidecar", "soft", "hard", "none"], help="字幕提取模式")
     parser.add_argument("--subtitle-band", type=str, default=None, help="手动指定硬字幕纵向比例范围，如 0.58,0.82")
     parser.add_argument("--no-top-title", action="store_true", help="关闭短视频顶部常驻大标题提取")
@@ -5657,6 +6270,7 @@ def main() -> None:
         help="放大镜精读模式：导出 [START, END] 高清拼图（支持秒数、MM:SS 或 HH:MM:SS，可重复传入多个区间）",
     )
     parser.add_argument("--zoom-frames", type=int, default=8, help="每个放大镜区间抽取帧数（默认 8）")
+    parser.add_argument("--zoom-crop", type=str, default=None, help="放大镜局部空间裁剪框（归一化 x1,y1,x2,y2，如 0.1,0.75,0.9,0.99 看底部小字）")
     parser.add_argument("--zoom-raw", action="store_true", help="放大镜模式同时保存单张无损原帧")
 
     parser.add_argument("--json", action="store_true", help="仅向 stdout 输出紧凑 JSON 结果（日志输出到 stderr，适合 Agent 调用）")
@@ -5685,10 +6299,19 @@ def main() -> None:
 
     if args.max_images is not None and args.max_images < 1:
         parser.error("--max-images 必须为 >= 1 的整数。")
+    if args.token_budget is not None and args.token_budget < 258:
+        parser.error("--token-budget 必须为 >= 258 的整数（至少 1 个视觉瓦片）。")
     if args.sample_fps is not None and (not math.isfinite(args.sample_fps) or args.sample_fps <= 0):
         parser.error("--sample-fps 必须为 > 0 的数值。")
     if args.zoom_frames is not None and args.zoom_frames < 1:
         parser.error("--zoom-frames 必须为 >= 1 的整数。")
+
+    parsed_zoom_crop: Optional[Tuple[float, float, float, float]] = None
+    if args.zoom_crop:
+        try:
+            parsed_zoom_crop = parse_crop_box(args.zoom_crop)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     manual_band = None
     if args.subtitle_band:
@@ -5742,7 +6365,10 @@ def main() -> None:
         vp = targets[0]
         out_dir = args.output.resolve() if args.output else (Path.cwd() / "output" / vp.stem)
         zoom_results = [
-            export_zoom_clip(vp, out_dir, s, e, num_frames=args.zoom_frames, save_raw_frames=args.zoom_raw)
+            export_zoom_clip(
+                vp, out_dir, s, e,
+                num_frames=args.zoom_frames, save_raw_frames=args.zoom_raw, crop_box=parsed_zoom_crop,
+            )
             for s, e in parsed_zooms
         ]
         if args.json:
@@ -5797,6 +6423,9 @@ def main() -> None:
                 enable_contact_sheet=not args.no_contact_sheet,
                 reuse_subtitles=args.reuse_subtitles,
                 comparison_chart=args.comparison_chart,
+                debug_plot=args.debug_plot,
+                token_budget=args.token_budget,
+                inline_all_subs=args.inline_all_subs,
             )
             summaries.append(s)
         except Exception as exc:

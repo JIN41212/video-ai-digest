@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Video-AI-Digest v4.0 自动化回归测试套件（单元测试 + 合成场景端到端集成测试）
+Video-AI-Digest v4.2 自动化回归测试套件（单元测试 + 合成场景端到端集成测试）
 
 运行方式：
     python -m unittest test_video_digest.py -v
@@ -28,7 +28,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 PROJECT_DIR = Path(__file__).resolve().parent
 SCRIPT_PATH = PROJECT_DIR / "video_digest.py"
-SKILL_SCRIPT_PATH = Path(r"C:\Users\qianj\.gemini\config\skills\video-ai-digest\scripts\video_digest.py")
+SKILL_SCRIPT_PATH = Path.home() / ".gemini" / "config" / "skills" / "video-ai-digest" / "scripts" / "video_digest.py"
 
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
@@ -219,11 +219,16 @@ class TestVideoDigestUnit(unittest.TestCase):
         font = _load_font(34)
         draw.text((40, 24), "黄色描边字幕测试", font=font, fill=(255, 228, 30), stroke_width=3, stroke_fill=(12, 12, 12))
         bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
-        variants = vd.prepare_subtitle_variants([bgr])
-        self.assertEqual(len(variants), 2, "亮黄字黑描边应生成柔和反色增强变体")
+        # v4.2 默认单帧原图直喂（RapidOCR 不再做 HSV 硬阈值二值化）
+        default_vars = vd.prepare_subtitle_variants([bgr])
+        self.assertEqual(len(default_vars), 1, "默认应仅返回 1 张原彩预处理图直喂 RapidOCR")
+        # 显式开启二值变体（供 Windows 原生 OCR 兜底）仍生成亮黄字反色增强图
+        bin_vars = vd.prepare_subtitle_variants([bgr], include_binary_variants=True)
+        self.assertEqual(len(bin_vars), 2, "include_binary_variants=True 时亮黄字黑描边应生成反色增强变体")
 
     def test_workspace_and_skill_script_in_sync(self):
-        self.assertTrue(SKILL_SCRIPT_PATH.exists(), f"全局 Skill 脚本不存在: {SKILL_SCRIPT_PATH}")
+        if not SKILL_SCRIPT_PATH.exists():
+            self.skipTest(f"未安装全局 Skill 脚本，跳过同步校验: {SKILL_SCRIPT_PATH}")
         h1 = hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest()
         h2 = hashlib.sha256(SKILL_SCRIPT_PATH.read_bytes()).hexdigest()
         self.assertEqual(h1, h2, "工作区脚本与全局 Skill 内置脚本 SHA256 不一致！")
@@ -375,8 +380,9 @@ class TestVideoDigestUnit(unittest.TestCase):
         font = _load_font(32)
         draw.text((36, 26), "纯白底细黑描边字幕", font=font, fill=(255, 255, 255), stroke_width=2, stroke_fill=(15, 15, 15))
         bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
-        variants = vd.prepare_subtitle_variants([bgr])
-        self.assertGreaterEqual(len(variants), 2, "纯白底细描边字幕应生成专用描边增强变体")
+        self.assertEqual(len(vd.prepare_subtitle_variants([bgr])), 1)
+        variants = vd.prepare_subtitle_variants([bgr], include_binary_variants=True)
+        self.assertGreaterEqual(len(variants), 2, "include_binary_variants=True 时纯白底细描边应生成描边增强变体")
 
     def test_center_biased_motion_contour_box(self):
         cmap = np.zeros((160, 260), dtype=np.uint8)
@@ -414,7 +420,9 @@ class TestVideoDigestE2E(unittest.TestCase):
         self.assertIn("防伪细节", res["query_terms"])
         self.assertIn("喷头水雾", res["query_terms"])
         self.assertGreater(res["estimated_frame_reduction_pct"], 80.0)
-        self.assertTrue(Path(res["diagnostic_plot"]).exists())
+        # v4.2 默认关闭 motion_curve.png（改为 --debug-plot 按需生成）
+        self.assertEqual(res["diagnostic_plot"], "")
+        self.assertFalse((out_dir / "motion_curve.png").exists())
         md = Path(res["prompt_markdown"]).read_text(encoding="utf-8")
         self.assertIn("🎯", md)
 
@@ -803,6 +811,8 @@ class TestVideoDigestE2E(unittest.TestCase):
         ts = res["token_savings"]
         self.assertIn("gemini_1fps_flat", ts["token_models"])
         self.assertIn("gemini_1fps_tile768", ts["token_models"])
+        self.assertIn("openai_high_512", ts["token_models"])
+        self.assertIn("claude_vision", ts["token_models"])
         self.assertIn("patch_28x28", ts["token_models"])
         self.assertEqual(ts["raw"]["frames"], 80)
         self.assertGreater(ts["digest"]["images_count"], 0)
@@ -893,6 +903,113 @@ class TestVideoDigestE2E(unittest.TestCase):
         out_png = self.tmp_root / "many_cuts.png"
         vd.save_diagnostic_plot(metrics, [], [], vd.AudioAnalysis(), vd.PRESETS["long"], out_png)
         self.assertTrue(out_png.exists() and out_png.stat().st_size > 5_000)
+
+    def test_v42_tile_aware_canvas_and_single_frame_bounds(self):
+        # 横屏 3x3、3x4、4x4、4x5 必须严格锁入 1536x768（2 瓦片 = 516 tok）
+        for w0, h0 in ((1280, 720), (1920, 1080)):
+            for rows, cols in ((2, 2), (3, 3), (3, 4), (4, 4), (4, 5)):
+                _, _, cw, ch = vd.solve_tile_aware_canvas(w0, h0, rows, cols, gap=4, max_edge=1536)
+                self.assertLessEqual(cw, 1536, f"{w0}x{h0} {rows}x{cols} cw={cw} 越过 1536 瓦片线")
+                self.assertLessEqual(ch, 768, f"{w0}x{h0} {rows}x{cols} ch={ch} 越过 768 瓦片线")
+                self.assertEqual(vd._tile_tokens(cw, ch, 768, 258), 516)
+        # 竖屏 2x4 严格锁入 1536x1536（<=4 瓦片）
+        _, _, vw_c, vh_c = vd.solve_tile_aware_canvas(720, 1280, 2, 4, gap=4, max_edge=1536)
+        self.assertLessEqual(vw_c, 1536)
+        self.assertLessEqual(vh_c, 1536)
+        # 单帧：普通定场 <=768（1 瓦片），高细节横屏 <=1536x768（2 瓦片）
+        nw_lo, nh_lo = vd.fit_single_frame_to_tiles(1920, 1080, high_detail=False)
+        self.assertLessEqual(max(nw_lo, nh_lo), 768)
+        self.assertEqual(vd._tile_tokens(nw_lo, nh_lo, 768, 258), 258)
+        nw_hi, nh_hi = vd.fit_single_frame_to_tiles(1920, 1080, high_detail=True)
+        self.assertLessEqual(nw_hi, 1536)
+        self.assertLessEqual(nh_hi, 768)
+        self.assertEqual(vd._tile_tokens(nw_hi, nh_hi, 768, 258), 516)
+
+    def test_v42_ocr_conf_weighting_and_2d_corner_box_suppression(self):
+        # 高置信度干净句应击败多抠出 2 个低置信度噪声字的劣化变体
+        clean_sc = vd.score_ocr_candidate("飓风相机Pro版", conf=0.90)
+        noisy_sc = vd.score_ocr_candidate("胞风相机Pro版并营", conf=0.56)
+        self.assertGreater(clean_sc, noisy_sc, f"clean={clean_sc:.2f} 应 > noisy={noisy_sc:.2f}")
+
+        # 右下极角反复出现不同乱码（文本毫不相似），2D 空间 Box 聚类应自动剔除
+        wins = [
+            [("今天开海吃海鲜", 0.48, 0.52, 0.92), ("甲乙", 0.91, 0.80, 0.64)],
+            [("海肠捞饭血好吃", 0.50, 0.50, 0.91), ("丙丁", 0.90, 0.82, 0.61)],
+            [("皮皮虾特别肥美", 0.49, 0.51, 0.89), ("戊己", 0.92, 0.79, 0.66)],
+            [("老板再来一盘", 0.47, 0.53, 0.93), ("庚辛", 0.91, 0.81, 0.62)],
+            [("八种海鲜大包子", 0.51, 0.49, 0.90), ("壬癸", 0.90, 0.80, 0.65)],
+        ]
+        cleaned = vd.suppress_static_edge_tokens(wins)
+        for row, bad in zip(cleaned, ("甲乙", "丙丁", "戊己", "庚辛", "壬癸")):
+            joined = " ".join(row)
+            self.assertNotIn(bad, joined, f"角落高频低置信度水印乱码 {bad} 应被抑制: {cleaned}")
+        self.assertIn("海肠捞饭血好吃", " ".join(cleaned[1]))
+
+    def test_v42_hsv_v_channel_and_cross_shot_local_diff(self):
+        # 无彩色深灰 vs 亮白 UI 切换，补入 V 通道后距离应显著 > 0.25 且 <= 1.0
+        dark_ui = np.full((90, 160, 3), 28, dtype=np.uint8)
+        light_ui = np.full((90, 160, 3), 235, dtype=np.uint8)
+        hd = vd.hist_distance(vd.compute_block_hsv_hist(dark_ui), vd.compute_block_hsv_hist(light_ui))
+        self.assertGreater(hd, 0.25, f"补入亮度 V 通道后黑白 UI 切换距离应显著: {hd}")
+        self.assertLessEqual(hd, 1.001)
+
+        # 同背景跨镜头切回，但在中央放一块明显高对比新道具/白板，不应被误去重
+        w, h, fps = 480, 270, 15
+        bg = _make_textured_scene(w, h, bg_rgb=(170, 165, 155), seed=707)
+        mid = _make_textured_scene(w, h, bg_rgb=(60, 130, 210), seed=708)
+        bg_prop = bg.copy()
+        cv2.rectangle(bg_prop, (150, 70), (330, 195), (250, 250, 250), -1)
+        cv2.putText(bg_prop, "NEW", (185, 150), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (15, 15, 15), 4)
+        vp = self.tmp_root / "prop_revisit.mp4"
+        _write_video(vp, [bg] * 25 + [mid] * 25 + [bg_prop] * 25, fps=fps)
+        res = vd.process_video(vp, self.tmp_root / "out_prop", preset_name="short", subtitle_mode="none", enable_audio=False, keep_outro=True)
+        self.assertEqual(res["dedup_revisits_skipped"], 0, "切回同背景但局部新增明显白板道具时不应误去重")
+
+    def test_v42_token_budget_zoom_crop_folding_debug_plot_and_no_clip(self):
+        # 1) open_clip 已彻底移除
+        self.assertFalse(hasattr(vd, "try_clip_query_scoring"))
+        self.assertNotIn("open_clip", vd.check_environment()["optional_enhancers"])
+
+        # 2) --zoom-crop 参数校验与实际裁切导出
+        self.assertEqual(vd.parse_crop_box("0.1, 0.7, 0.9, 0.98"), (0.1, 0.7, 0.9, 0.98))
+        for bad in ("0.1,0.2,0.3", "0.8,0.1,0.2,0.9", "0.1,0.1,0.12,0.9", "-0.1,0,0.5,0.5"):
+            with self.assertRaises(ValueError):
+                vd.parse_crop_box(bad)
+
+        w, h, fps = 640, 360, 10
+        scenes = [_make_textured_scene(w, h, bg_rgb=(40 + i * 30, 220 - i * 25, 100 + (i % 3) * 50), seed=800 + i) for i in range(6)]
+        vp = self.tmp_root / "v42_feat.mp4"
+        _write_video(vp, [s for s in scenes for _ in range(15)], fps=fps)  # 9s
+
+        zres = vd.export_zoom_clip(vp, self.tmp_root / "z_crop", 0.5, 2.0, num_frames=1, crop_box=(0.25, 0.5, 0.75, 1.0))
+        self.assertEqual(zres["crop_box"], [0.25, 0.5, 0.75, 1.0])
+        self.assertEqual(zres["crop_px"], [160, 180, 480, 360])
+        with Image.open(zres["files"][0]) as pim:
+            self.assertEqual(pim.size, (320, 180))
+
+        # 3) --token-budget 强约束 + --debug-plot 按需生成
+        r_bud = vd.process_video(
+            vp, self.tmp_root / "out_bud", preset_name="short", subtitle_mode="none",
+            enable_audio=False, keep_outro=True, token_budget=774, debug_plot=True,
+        )
+        self.assertLessEqual(r_bud["token_savings"]["token_models"]["gemini_1fps_tile768"]["digest_visual_tokens"], 774)
+        self.assertTrue(r_bud["diagnostic_plot"] and Path(r_bud["diagnostic_plot"]).exists())
+
+        # 4) index 层 >120 条字幕默认折叠，inline_all_subs=True 全部展开
+        many_cues = [vd.SubtitleCue(i * 0.5, i * 0.5 + 0.4, f"第{i}条测试字幕内容") for i in range(180)]
+        chaps = [vd.ChapterInfo(1, 0.0, 45.0, 0, 5.0), vd.ChapterInfo(2, 45.0, 90.0, 450, 50.0)]
+        vinfo = {"duration": 90.0, "width": 1280, "height": 720, "is_vertical": False}
+        md_fold = vd.build_index_overview_markdown(
+            vp, vinfo, vd.PRESETS["long"], chaps, ["01_chapter_sheet_p1.jpg"],
+            many_cues, "test", [], vd.AudioAnalysis(), subtitles_srt_path="subtitles.srt",
+        )
+        md_full = vd.build_index_overview_markdown(
+            vp, vinfo, vd.PRESETS["long"], chaps, ["01_chapter_sheet_p1.jpg"],
+            many_cues, "test", [], vd.AudioAnalysis(), subtitles_srt_path="subtitles.srt", inline_all_subs=True,
+        )
+        self.assertIn("已自动折叠", md_fold)
+        self.assertLess(len(md_fold), len(md_full) * 0.65)
+        self.assertIn("第179条测试字幕内容", md_full)
 
 
 if __name__ == "__main__":
