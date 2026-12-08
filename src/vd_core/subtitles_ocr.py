@@ -1019,12 +1019,19 @@ def extract_visual_tags_from_anchors(
             norm = normalize_sub_text(txt)
             if len(norm) < 2 or is_platform_noise_text(txt):
                 continue
-            # 过滤纯数字乱码（保留含单位/价格符号的数字如 ¥20、20元）
-            if re.fullmatch(r"\d{1,3}", norm):
+            # 过滤纯数字乱码 / 手机时间 / 抖音号（保留含单位/价格符号的数字如 ¥20、20元）
+            if re.fullmatch(r"\d+(?:[:：.\-/]\d+)*", txt.strip()) or re.fullmatch(r"\d{1,3}", norm) or re.fullmatch(r"\d{5,}", norm):
                 continue
             # 过滤单汉字重复或纯符号
             if len(set(norm)) == 1 and len(norm) >= 3:
                 continue
+            # 过滤无汉字且极短或低置信度残缺英文乱码（如 LET / ppleLog）
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", txt))
+            if not has_cjk:
+                if len(norm) <= 3 and not re.search(r"[¥￥$%]|\d+[a-z]{1,3}$", norm):
+                    continue
+                if conf < 0.80:
+                    continue
             try:
                 xs = [float(pt[0]) / max(1.0, iw) for pt in item[0]]
                 ys = [float(pt[1]) / max(1.0, ih) for pt in item[0]]
@@ -1037,8 +1044,10 @@ def extract_visual_tags_from_anchors(
             # 排除底部硬字幕带（只收非底部花字 / 标题 / 价格牌 / 中部浮字）
             if sb_lo <= cy <= sb_hi and (y2 - y1) < 0.22:
                 continue
-            # 竖屏极端顶部状态栏/底部操作条过滤
-            if is_vertical and (cy < 0.04 or cy > 0.91):
+            # 竖屏/横屏极端顶栏状态条（手机时间/信号/电池）与底部操作条过滤
+            if is_vertical and (cy < 0.045 or cy > 0.91):
+                continue
+            if (not is_vertical) and cy < 0.06 and len(norm) <= 6:
                 continue
             if norm in seen_in_frame:
                 continue
@@ -1046,6 +1055,9 @@ def extract_visual_tags_from_anchors(
             hits.append((txt, conf, (round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3)), cx, cy))
 
             is_edge = (cx <= 0.22 or cx >= 0.78 or cy <= 0.12 or cy >= 0.88)
+            # 过滤抖音/快手边角放大镜搜索作者水印（🔍 常被 OCR 识别为前缀 'Q'，如 "Q明天.剪" / "Q刚风影片"）
+            if is_edge and re.fullmatch(r"[Qq][\u4e00-\u9fffA-Za-z0-9._\-]{1,14}", txt.strip()):
+                continue
             if is_edge:
                 placed = False
                 for cl in edge_clusters:
@@ -1106,7 +1118,10 @@ def extract_visual_tags_from_anchors(
                 )
             )
 
-    hotwords_src = [vt.text for vt in tags if vt.conf >= 0.78 and 2 <= len(normalize_sub_text(vt.text)) <= 10]
+    hotwords_src = [
+        vt.text for vt in tags
+        if vt.conf >= 0.80 and 2 <= len(normalize_sub_text(vt.text)) <= 10 and re.search(r"[\u4e00-\u9fff]", vt.text)
+    ]
     hotwords = extract_hotwords_from_texts(hotwords_src, max_words=16)
     return tags, hotwords
 
@@ -1432,11 +1447,24 @@ def search_dual_track_bm25(
     q_lex: List[str] = []
     q_ph: List[str] = []
     q_term_skels: Dict[str, List[str]] = {}
+    q_term_raw_py: Dict[str, List[str]] = {}
+    # 识别哪些是查询原始主词 vs 4+字长词自动拆出的跨界 2-gram（禁止无意义跨界 2-gram 做模糊拼音扩招）
+    raw_primary_pieces = {
+        p.lower() for p in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{2,}", query or "")
+    }
+    phonetic_eligible: Set[str] = set()
     for qt in q_terms:
         lx, ph = _tokenize_for_bm25(qt)
         q_lex.extend(lx)
-        q_ph.extend(ph)
-        q_term_skels[qt] = text_to_phonetic_skeletons(qt)
+        # 仅当 qt 是独立词（或位于长词首尾的自然子词）时允许进入声韵近音通道，杜绝“大连海鲜包子”切出“连海/鲜包”误伤全片
+        is_primary = (qt in raw_primary_pieces) or any(
+            (len(rp) >= 4 and (rp.startswith(qt) or rp.endswith(qt))) for rp in raw_primary_pieces
+        )
+        if is_primary:
+            phonetic_eligible.add(qt)
+            q_ph.extend(ph)
+            q_term_skels[qt] = text_to_phonetic_skeletons(qt)
+            q_term_raw_py[qt] = [char_to_pinyin(ch) for ch in qt if "\u4e00" <= ch <= "\u9fff"]
     q_lex = list(dict.fromkeys(q_lex))
     q_ph = list(dict.fromkeys(q_ph))
 
@@ -1458,22 +1486,29 @@ def search_dual_track_bm25(
     sc_lex = _bm25_channel(q_lex, docs_lex, avgdl_l)
     sc_ph = _bm25_channel(q_ph, docs_ph, avgdl_p)
 
-    # 同步回写 VisualTag 与 SubtitleCue 的字面 / 声韵近音命中
+    # 同步回写 VisualTag 与 SubtitleCue 的字面 / 严格声韵近音命中（宁缺毋滥，杜绝假阳性）
     def _match_terms_on_text(txt: str) -> Tuple[List[str], List[str]]:
         low = txt.lower()
-        t_sk = text_to_phonetic_skeletons(txt)
+        t_cjk = [ch for ch in txt if "\u4e00" <= ch <= "\u9fff"]
+        t_sk = [pinyin_to_skeleton(char_to_pinyin(ch)) for ch in t_cjk]
+        t_raw = [char_to_pinyin(ch) for ch in t_cjk]
         exact_h: List[str] = []
         ph_h: List[str] = []
         for qt in q_terms:
             if qt in low:
                 exact_h.append(qt)
-            else:
+            elif qt in phonetic_eligible:
                 qsk = q_term_skels.get(qt) or []
-                if len(qsk) >= 2 and len(t_sk) >= len(qsk):
+                qraw = q_term_raw_py.get(qt) or []
+                if len(qsk) >= 2 and len(qsk) == len(qraw) and len(t_sk) >= len(qsk):
                     for pos_i in range(0, len(t_sk) - len(qsk) + 1):
                         if t_sk[pos_i:pos_i + len(qsk)] == qsk:
-                            ph_h.append(qt)
-                            break
+                            # 额外核验原始拼音相似度，允许平翘舌/前后鼻音/同音错字，但拦截声韵过远的误撞
+                            cand_raw = t_raw[pos_i:pos_i + len(qsk)]
+                            raw_sim = difflib.SequenceMatcher(None, "_".join(qraw), "_".join(cand_raw)).ratio()
+                            if raw_sim >= (0.72 if len(qsk) == 2 else 0.65):
+                                ph_h.append(qt)
+                                break
         return exact_h, ph_h
 
     for vt in visual_tags:
@@ -1491,8 +1526,8 @@ def search_dual_track_bm25(
 
     ranked_raw: List[dict] = []
     for i, (ws, we) in enumerate(windows):
-        comb = sc_lex[i] + 0.55 * sc_ph[i]
-        if comb <= 0.05:
+        comb = sc_lex[i] + 0.45 * sc_ph[i]
+        if comb <= 0.08:
             continue
         exact_hits: List[str] = []
         ph_hits: List[str] = []
@@ -1506,6 +1541,8 @@ def search_dual_track_bm25(
             eh, ph = _match_terms_on_text(vt.text)
             exact_hits.extend(eh)
             ph_hits.extend(ph)
+        if not exact_hits and not ph_hits:
+            continue
         ranked_raw.append({
             "start": round(ws, 2),
             "end": round(we, 2),
@@ -1521,17 +1558,33 @@ def search_dual_track_bm25(
         })
 
     ranked_raw.sort(key=lambda r: r["score"], reverse=True)
-    # 轻量非极大值抑制（NMS）：避免相邻重叠 >60% 的滑窗挤满 Top-K
-    selected: List[dict] = []
+    # 重叠/相邻滑窗强制合并（Interval Merge + NMS）：消除 05:39~05:54 与 05:47~06:02 重复占坑
+    merged: List[dict] = []
     for cand in ranked_raw:
-        ov_dup = False
-        for prev in selected:
-            ov = min(cand["end"], prev["end"]) - max(cand["start"], prev["start"])
-            if ov > 0.55 * win:
-                ov_dup = True
+        merged_into = False
+        for prev in merged:
+            gap = max(cand["start"] - prev["end"], prev["start"] - cand["end"])
+            new_s = min(cand["start"], prev["start"])
+            new_e = max(cand["end"], prev["end"])
+            if gap <= 3.0 and (new_e - new_s) <= max(35.0, win * 2.4):
+                prev["start"] = round(new_s, 2)
+                prev["end"] = round(new_e, 2)
+                prev["start_ts"] = format_timestamp(new_s, False)
+                prev["end_ts"] = format_timestamp(new_e, False)
+                prev["score"] = round(max(prev["score"], cand["score"]), 3)
+                prev["lex_score"] = round(max(prev["lex_score"], cand["lex_score"]), 3)
+                prev["phonetic_score"] = round(max(prev["phonetic_score"], cand["phonetic_score"]), 3)
+                prev["matched_terms"] = list(dict.fromkeys(prev["matched_terms"] + cand["matched_terms"]))[:6]
+                prev["phonetic_hits"] = [
+                    p for p in dict.fromkeys(prev["phonetic_hits"] + cand["phonetic_hits"])
+                    if p not in prev["matched_terms"]
+                ][:6]
+                prev["cue_snippets"] = list(dict.fromkeys(prev["cue_snippets"] + cand["cue_snippets"]))[:3]
+                prev["tag_snippets"] = list(dict.fromkeys(prev["tag_snippets"] + cand["tag_snippets"]))[:4]
+                merged_into = True
                 break
-        if not ov_dup:
-            selected.append(cand)
-            if len(selected) >= top_k:
-                break
-    return selected
+        if not merged_into:
+            merged.append(cand)
+
+    merged.sort(key=lambda r: r["score"], reverse=True)
+    return merged[:top_k]

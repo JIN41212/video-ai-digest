@@ -1,0 +1,6 @@
+# 全功能本地离线增强（本地离线语音转写 + 抖音/B站链接抓取 + MCP Server）
+-r requirements.txt
+faster-whisper>=1.0.0
+yt-dlp>=2024.1.0
+mcp>=1.0.0
+matplotlib>=3.7.0

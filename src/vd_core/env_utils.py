@@ -185,6 +185,11 @@ def check_environment() -> dict:
 
     win_ocr = os.name == "nt"
     win_audio = os.name == "nt"
+    ffmpeg_install = (
+        "winget install Gyan.FFmpeg" if os.name == "nt"
+        else ("brew install ffmpeg" if sys.platform == "darwin" else "sudo apt install ffmpeg")
+    )
+    ext_asr_url = (os.environ.get("VD_ASR_API_URL") or "").strip()
     status = {
         "python": sys.version.split()[0],
         "platform": sys.platform,
@@ -199,11 +204,16 @@ def check_environment() -> dict:
             "windows_ocr": win_ocr,
             "windows_media_transcoder_audio": win_audio,
         },
+        "external_asr_api": {
+            "configured": bool(ext_asr_url),
+            "url": ext_asr_url,
+            "model": (os.environ.get("VD_ASR_API_MODEL") or "FunAudioLLM/SenseVoiceSmall").strip(),
+        },
         "gpu_acceleration": detect_gpu_info(),
         "optional_enhancers": {
             "rapidocr_onnxruntime": {
                 "installed": has_mod("rapidocr_onnxruntime"),
-                "benefit": "复杂花字/描边硬字幕 OCR 准确率大幅提升",
+                "benefit": "复杂花字/描边硬字幕 OCR 准确率大幅提升（跨平台）",
                 "install": "pip install rapidocr_onnxruntime",
             },
             "faster_whisper": {
@@ -219,17 +229,22 @@ def check_environment() -> dict:
             "ffmpeg": {
                 "installed": bool(find_cli_binary("ffmpeg")),
                 "benefit": "无损抽取 MP4/MKV 内封软字幕流 + 跨平台音轨解码",
-                "install": "winget install Gyan.FFmpeg",
+                "install": ffmpeg_install,
             },
             "yt-dlp": {
                 "installed": bool(find_cli_binary("yt-dlp")),
-                "benefit": "直接传入 B站/抖音/YouTube 链接并优先拉取官方字幕",
+                "benefit": "直接传入 B站/抖音/小红书/YouTube 链接或分享口令并拉取官方字幕",
                 "install": "pip install yt-dlp",
             },
             "pyav": {
                 "installed": has_mod("av"),
-                "benefit": "备用音视频高速解码后端",
+                "benefit": "音视频真实 PTS 高速解码后端",
                 "install": "pip install av",
+            },
+            "mcp": {
+                "installed": bool(has_mod("mcp") or has_mod("fastmcp")),
+                "benefit": "启动标准 MCP Server 接入 Cherry Studio / OpenClaw / Claude / Cursor",
+                "install": "pip install mcp",
             },
         },
     }
@@ -591,11 +606,29 @@ def hist_distance(h1: np.ndarray, h2: np.ndarray) -> float:
 # 可选 URL 拉取（yt-dlp：优先复用平台官方字幕）
 # ============================================================================
 
-def download_video_url(url: str, target_dir: Path) -> Path:
+def extract_url_from_text(raw: str) -> Optional[str]:
+    """从群聊分享口令（抖音/B站/小红书/快手等）或纯链接文本中清洗并提取第一个合法 http(s) URL。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    m = re.search(r"https?://[^\s<>\"'\]）)】】]+", s, flags=re.IGNORECASE)
+    if not m:
+        return None
+    url = m.group(0).rstrip(".,;:!?，。；：！？、\"'")
+    return url if len(url) >= 10 else None
+
+
+def download_video_url(
+    url_or_text: str,
+    target_dir: Path,
+    cookies_from_browser: Optional[str] = None,
+    max_filesize_mb: int = 350,
+) -> Path:
+    url = extract_url_from_text(url_or_text) or url_or_text.strip()
     ytdlp = find_cli_binary("yt-dlp")
     if not ytdlp:
         raise RuntimeError(
-            "检测到网页链接输入，但系统未安装 yt-dlp。请先运行 `pip install yt-dlp` 后重试。"
+            "检测到网页链接/分享口令输入，但系统未安装 yt-dlp。请先运行 `pip install yt-dlp` 后重试。"
         )
     dl_dir = target_dir / "_downloaded"
     dl_dir.mkdir(parents=True, exist_ok=True)
@@ -603,22 +636,33 @@ def download_video_url(url: str, target_dir: Path) -> Path:
     cmd = [
         ytdlp,
         "--no-playlist",
-        "-f", "best[ext=mp4][height<=1080]/best[ext=mp4]/best",
+        "-f", "best[ext=mp4][height<=720]/best[ext=mp4][height<=1080]/best[ext=mp4]/best",
         "--write-subs", "--write-auto-subs",
         "--sub-langs", "zh.*,zh-Hans,zh-CN,en.*",
         "--convert-subs", "srt",
         "-o", out_tpl,
-        url,
     ]
+    if max_filesize_mb and max_filesize_mb > 0:
+        cmd.extend(["--max-filesize", f"{int(max_filesize_mb)}M"])
+    ck = (cookies_from_browser or os.environ.get("VD_COOKIES_FROM_BROWSER") or "").strip()
+    if ck:
+        cmd.extend(["--cookies-from-browser", ck])
+    cmd.append(url)
     log_info(f"[下载] 正在通过 yt-dlp 拉取视频与官方字幕: {url} ...")
-    subprocess.run(cmd, check=True, timeout=300, stdout=subprocess.DEVNULL if _LOG_TO_STDERR else None)
+    try:
+        subprocess.run(cmd, check=True, timeout=300, stdout=subprocess.DEVNULL if _LOG_TO_STDERR else None)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"yt-dlp 下载失败（退出码 {exc.returncode}）。"
+            "若是抖音/小红书/B站防风控或需要登录态，可尝试传 `--cookies-from-browser edge`（或 chrome）后重试。"
+        ) from exc
     vids = sorted(
         [p for p in dl_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS],
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
     if not vids:
-        raise RuntimeError("yt-dlp 执行完成，但未找到下载的视频文件。")
+        raise RuntimeError("yt-dlp 执行完成，但未找到下载的视频文件（可能因超大小限制或平台需要 Cookie）。")
     return vids[0]
 
 

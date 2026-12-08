@@ -1,0 +1,6 @@
+# 基础运行必需（约 1~2 分钟装完；无显卡小服务器配合免费外部 ASR API 即可直接起飞）
+opencv-python>=4.8.0
+numpy>=1.24.0
+Pillow>=10.0.0
+av>=12.0.0
+rapidocr-onnxruntime>=1.2.0

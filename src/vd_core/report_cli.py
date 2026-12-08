@@ -502,28 +502,26 @@ def build_index_overview_markdown(
     visual_tags: Sequence[VisualTag] = (),
     asr_corrections: Sequence[dict] = (),
     bm25_hits: Sequence[dict] = (),
+    include_debug_stats: bool = False,
+    auto_drilldown_image: str = "",
 ) -> str:
-    """生成长视频分层索引模式 (--mode index) 的总览导读文档（含下钻命令）。"""
+    """生成长视频分层索引模式 (--mode index) 的总览导读文档（默认极简无噪音，--debug-stats 时附加跑分统计）。"""
     dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
     orient = "竖屏" if video_info.get("is_vertical") else "横屏"
-    dec_tag = f" | 解码：`{video_info['decoder_backend']}`" if video_info.get("decoder_backend") else ""
-    vfr_tag = " (VFR真实PTS)" if video_info.get("is_vfr_detected") else ""
     lines = [
-        f"# 长视频分层章节总览：`{video_path.name}`",
+        f"# 视频章节总览：`{video_path.name}`",
         "",
-        "当前输出为 **第一层总览索引 (`--mode index`)**。请先浏览 **章节总览接触表** 与 **完整字幕/章节目录** 定位目标段落，再按需用 `--range START END --mode digest` 下钻精读局部片段，必要时用 `--zoom START END` 逐帧放大。",
-        "",
-        "## 一、元信息与扫描策略",
-        f"- 原视频：`{dur}` | `{video_info.get('width')}x{video_info.get('height')}`（{orient}）| 预设：`{preset.name}` | 有效扫描：`{video_info.get('effective_sample_fps', preset.sample_fps)} FPS`{dec_tag}{vfr_tag}"
-        + ("（流式低内存" + (" + 跳跃Seek" if video_info.get("jump_seek_used") else "") + "）" if video_info.get("streaming_scan") else ""),
-        f"- 结构统计：硬切 **{video_info.get('hard_cuts_count', 0)}** 处 / 渐变软转场 **{video_info.get('soft_cuts_count', 0)}** 处 | 自动划分为 **{len(chapters)} 个章节**",
-        f"- 总览图片：共 **{len(sheet_files)} 张** 章节接触表：" + "、".join(f"`{fn}`" for fn in sheet_files),
+        "## 一、视频概览",
+        f"- 时长：`{dur}` | `{video_info.get('width')}x{video_info.get('height')}`（{orient}）| 共 **{len(chapters)} 个章节**",
+        f"- 总览接触表：" + "、".join(f"`{fn}`" for fn in sheet_files),
     ]
+    if auto_drilldown_image:
+        lines.append(f"- **提问自动聚焦拼图**：`{auto_drilldown_image}`（已针对下方 BM25 Top-1 命中段自动抽取高清画面）")
     if audio.has_audio:
         lines.append(
-            f"- 音轨分析（`{audio.backend}`）：有效发声占比 `{audio.active_ratio:.0%}` | 高能波峰 **{len(audio.peaks)}** 个 | 静音停顿 **{len(audio.silence_gaps)}** 处"
+            f"- 音轨：有效发声占比 `{audio.active_ratio:.0%}` | 音量突增 **{len(audio.peaks)}** 处"
         )
-    if token_savings:
+    if include_debug_stats and token_savings:
         raw_s = token_savings["raw"]
         dig_s = token_savings["digest"]
         red_s = token_savings["reduction_pct"]
@@ -538,7 +536,7 @@ def build_index_overview_markdown(
             f" | Token（28×28 块）{p28_txt}"
         )
     if query:
-        lines.append(f"- **定向关注问题 (`--query`)**：`{query}`（下表带 🎯 为命中章节）")
+        lines.append(f"- 关注问题：`{query}`（带 🎯 为命中章节）")
 
     lines.extend([
         "",
@@ -661,18 +659,169 @@ def build_index_overview_markdown(
         lines.append("```")
 
     reuse_tip = (
-        f"；可加 `--reuse-subtitles \"{subtitles_srt_path}\"` 直接复用首层字幕免重跑 ASR。"
+        f"（可加 `--reuse-subtitles \"{subtitles_srt_path}\"` 跳过重跑转写）"
         if subtitles_srt_path
-        else "。"
+        else ""
     )
     lines.extend([
         "",
-        "## 四、三层阅读建议",
-        "1. 若只需整体摘要或回答宏观问题，直接基于上方章节表、接触表与完整字幕作答即可。",
-        f"2. 若需细看某章节的动作过程、特写文字或界面变化，运行对应 `--range START END --mode digest`{reuse_tip}",
-        "3. 若仍需看清局部 1~3 秒微动作，再对该区间运行 `--zoom START END`。",
+        f"> 如需细看某段画面，运行 `--range START END --mode digest`{reuse_tip}；局部 1~3 秒放大用 `--zoom START END`。",
     ])
     return "\n".join(lines) + "\n"
+
+
+def build_chat_context_markdown(
+    video_name: str,
+    video_info: dict,
+    items: Sequence[DigestItem],
+    cues: Sequence[SubtitleCue],
+    top_title: str = "",
+    audio: Optional[AudioAnalysis] = None,
+    visual_tags: Sequence[VisualTag] = (),
+    query: str = "",
+) -> str:
+    """
+    专为 AI 群聊助手 / AI 养成打造的「零人设污染」纯净看片剧本：
+    - 绝不包含“请按时间线客观总结”的指令注入（把说话风格 100% 留给 Bot 自己的人设）；
+    - 绝不包含 Token 省流喜报、0~100 打分拆解等噪音；
+    - 仅以极简、客观、高密度的时间轴形式提供【画面图片说明 + 台词对白 + 画面文字/吐槽花字】。
+    """
+    dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
+    orient = "竖屏" if video_info.get("is_vertical") else "横屏"
+    img_items = [it for it in items if it.kind in ("keyframe", "grid")]
+    lines = [
+        f"[视频内容参考] 文件：{video_name}（时长 {dur}，{orient}）",
+    ]
+    if top_title:
+        lines.append(f"视频顶部标题：{top_title}")
+    if query:
+        lines.append(f"用户特别关注：{query}")
+
+    lines.append("")
+    lines.append("【画面顺序】（拼图请按格内 #1→#2→... 从左到右、从上到下顺着时间看）")
+    for idx, it in enumerate(img_items, start=1):
+        ov = cues_overlapping(cues, it.start_time, it.end_time, pad=0.25)
+        sub_inline = " / ".join(c.text for c in ov[:3])
+        if it.kind == "grid":
+            span_txt = f"{format_timestamp(it.start_time, False)}~{format_timestamp(it.end_time, False)}"
+            lines.append(f"图{idx} `{it.image_filename}`：全片时序分镜拼图 ({it.grid_rows}×{it.grid_cols}, {span_txt})")
+        else:
+            ts_txt = format_timestamp(it.start_time, False)
+            sub_part = f" | 同期台词：「{sub_inline}」" if sub_inline else ""
+            lines.append(f"图{idx} `{it.image_filename}`：{ts_txt} 清晰特写帧（{it.trigger_reason}）{sub_part}")
+
+    if cues:
+        lines.append("")
+        lines.append("【视频台词/字幕】")
+        for c in cues[:80]:
+            lines.append(f"[{format_timestamp(c.start, False)}] {c.text}")
+        if len(cues) > 80:
+            lines.append(f"...（其余 {len(cues) - 80} 句见字幕文件）")
+    elif audio and audio.has_audio:
+        lines.append("")
+        lines.append("【音频】无明显人声对白（主要为 BGM/环境音，请直接结合画面动作与表情理解）")
+
+    if visual_tags:
+        lines.append("")
+        lines.append("【画面文字/花字】")
+        for vt in visual_tags[:16]:
+            lines.append(f"[{format_timestamp(vt.timestamp, False)}] {vt.text}")
+
+    return "\n".join(lines) + "\n"
+
+
+def build_human_notes_markdown(
+    video_name: str,
+    video_info: dict,
+    items: Sequence[DigestItem],
+    cues: Sequence[SubtitleCue],
+    visual_tags: Sequence[VisualTag] = (),
+    contact_sheets: Sequence[str] = (),
+    top_title: str = "",
+) -> str:
+    """生成带相对路径内嵌图片 `![](images/xxx.jpg)` 的人类可读图文笔记（Obsidian / VS Code 开箱直看）。"""
+    dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
+    lines = [
+        f"# {top_title or video_name}",
+        "",
+        f"> 时长 `{dur}` | 分辨率 `{video_info.get('width')}x{video_info.get('height')}`",
+        "",
+    ]
+    for cs in contact_sheets:
+        lines.extend([f"## 全片分镜总览", "", f"![总览接触表](images/{cs})", ""])
+
+    img_items = [it for it in items if it.kind in ("keyframe", "grid") and it.image_filename]
+    if img_items:
+        lines.append("## 精选画面时间轴")
+        lines.append("")
+        for idx, it in enumerate(img_items, start=1):
+            ts_lbl = (
+                f"{format_timestamp(it.start_time, False)} ~ {format_timestamp(it.end_time, False)}"
+                if it.kind == "grid"
+                else format_timestamp(it.start_time, False)
+            )
+            lines.append(f"### {idx}. `{ts_lbl}` — {it.trigger_reason}")
+            lines.append("")
+            lines.append(f"![{it.image_filename}](images/{it.image_filename})")
+            ov = cues_overlapping(cues, it.start_time, it.end_time, pad=0.25)
+            if ov:
+                lines.append("")
+                for c in ov[:4]:
+                    lines.append(f"- `[{format_timestamp(c.start, False)}]` {c.text}")
+            lines.append("")
+
+    if visual_tags:
+        lines.extend(["## 画面花字 / 关键文字", ""])
+        for vt in visual_tags[:24]:
+            lines.append(f"- `[{format_timestamp(vt.timestamp, False)}]` {vt.text}")
+        lines.append("")
+
+    if cues:
+        lines.extend(["## 完整字幕记录", ""])
+        for c in cues:
+            lines.append(f"- `[{format_timestamp(c.start, False)}]` {c.text}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def build_compact_json_payload(summary: dict) -> dict:
+    """面向 Agent / Bot 的紧凑 stdout JSON 句柄（<30 行，避免 500 行全量 manifest 导致上下文双重付账）。"""
+    if summary.get("status") == "error":
+        return summary
+    return {
+        "status": summary.get("status", "ok"),
+        "mode": summary.get("mode", "digest"),
+        "preset": summary.get("preset", ""),
+        "video": summary.get("video", ""),
+        "duration_sec": summary.get("duration_sec", 0.0),
+        "range_sec": summary.get("range_sec"),
+        "output_dir": summary.get("output_dir", ""),
+        "images_count": summary.get("images_count", 0),
+        "images": summary.get("images", []),
+        "image_paths": summary.get("image_paths", []),
+        "contact_sheets": summary.get("contact_sheets", []),
+        "auto_drilldown_image": summary.get("auto_drilldown_image", ""),
+        "subtitles_count": summary.get("subtitles_count", 0),
+        "subtitles_srt": summary.get("subtitles_srt", ""),
+        "visual_tags_count": summary.get("visual_tags_count", 0),
+        "visual_tags": [
+            {"ts": format_timestamp(float(vt.get("timestamp", 0.0)), False), "text": vt.get("text", "")}
+            for vt in (summary.get("visual_tags") or [])[:12]
+        ],
+        "bm25_hits": [
+            {
+                "range": f"{h.get('start_ts')}~{h.get('end_ts')}",
+                "score": h.get("score"),
+                "terms": h.get("matched_terms") or h.get("phonetic_hits") or [],
+            }
+            for h in (summary.get("bm25_hits") or [])[:5]
+        ],
+        "prompt_markdown": summary.get("prompt_markdown", ""),
+        "notes_markdown": summary.get("notes_markdown", ""),
+        "manifest_json": str(Path(summary.get("output_dir", "")) / "manifest.json") if summary.get("output_dir") else "",
+        "elapsed_sec": summary.get("elapsed_sec", 0.0),
+    }
 
 
 def build_ai_prompt_markdown(
@@ -694,61 +843,40 @@ def build_ai_prompt_markdown(
     asr_corrections: Sequence[dict] = (),
     bm25_hits: Sequence[dict] = (),
     weights_profile: str = "",
+    include_debug_stats: bool = False,
 ) -> str:
+    if preset.name == "chat" and not include_debug_stats:
+        return build_chat_context_markdown(
+            video_name=video_name,
+            video_info=video_info,
+            items=items,
+            cues=cues,
+            top_title=top_title,
+            audio=audio,
+            visual_tags=visual_tags,
+            query=query,
+        )
+
     dur = format_timestamp(video_info.get("duration", 0.0), include_ms=False)
     orient = "竖屏" if video_info.get("is_vertical") else "横屏"
     img_items = [it for it in items if it.kind in ("keyframe", "grid")]
     revisit_cnt = sum(1 for it in items if it.kind == "revisit")
     range_sec = video_info.get("range_sec")
-    dec_lbl = f" | `{video_info['decoder_backend']}`" if video_info.get("decoder_backend") else ""
-    w_lbl = f" | 权重 `{weights_profile}`" if weights_profile else ""
-    scan_note = (
-        f" | 扫描 `{video_info.get('effective_sample_fps', preset.sample_fps)} FPS`{dec_lbl}{w_lbl}"
-        + (" (流式低内存)" if video_info.get("streaming_scan") else "")
-    )
 
     lines = [
-        f"# 视频智能浓缩导读包：`{video_name}`",
+        f"# 视频图文剧本：`{video_name}`",
         "",
-        "请结合下方 **按编号顺序上传的浓缩图片**、**音频能量事件** 与 **同步时间轴字幕**，完整还原并理解整段视频的内容、细节、反转与因果关系。",
-        "",
-        "## 一、元信息与阅读规则",
-        f"- 原视频：`{dur}` | `{video_info.get('width')}x{video_info.get('height')}`（{orient}）| 预设：`{preset.name}`{scan_note}"
-        + (
-            f" | 转场：{video_info.get('hard_cuts_count', 0)} 硬切"
-            + (f" / {video_info.get('soft_cuts_count', 0)} 渐变" if video_info.get("soft_cuts_count", 0) else "")
-        ),
+        "## 一、视频信息",
+        f"- 原视频：`{dur}` | `{video_info.get('width')}x{video_info.get('height')}`（{orient}）| 主图 **{len(img_items)}** 张"
+        + (f" + 分镜总览表 `{contact_sheet_name}`" if contact_sheet_name else "")
+        + (f"（省略 {revisit_cnt} 处重复镜头）" if revisit_cnt else ""),
+        "- 拼图 (`grid`) 请按格内 `#1 → #2 → ...`（从左到右、从上到下）依时间顺序阅读。",
     ]
     if range_sec:
         lines.append(
-            f"- **局部精读区间 (`--range`)**：`{format_timestamp(range_sec[0], False)} ~ {format_timestamp(range_sec[1], False)}`（以下时间戳均为原视频绝对时间）"
+            f"- 局部精读区间：`{format_timestamp(range_sec[0], False)} ~ {format_timestamp(range_sec[1], False)}`（绝对时间戳）"
         )
-    raw_total_f = int(video_info.get("total_frames", 0) or 0)
-    native_fps_v = max(1.0, float(video_info.get("native_fps") or 25.0))
-    eff_span_v = float(video_info.get("effective_span") or video_info.get("duration") or 0.0)
-    denom_f = (
-        max(1, min(raw_total_f, int(round(eff_span_v * native_fps_v))))
-        if (range_sec and raw_total_f > 0 and eff_span_v > 0)
-        else raw_total_f
-    )
-    scope_lbl = "区间" if range_sec else "原视频"
-    picked_f = sum(len(it.frame_indices) for it in img_items)
-    lines.extend([
-        f"- 浓缩结果：共 **{len(img_items)} 张主图**"
-        + (f" + **1 张全片分镜总览表 (`{contact_sheet_name}`)**" if contact_sheet_name else "")
-        + f"（含 {picked_f} 个精选画面"
-        + (
-            f"，较{scope_lbl} {denom_f} 帧压缩 "
-            f"{max(0.0, (1.0 - picked_f / max(1, denom_f)) * 100):.1f}%"
-            if denom_f > 0
-            else ""
-        )
-        + "）"
-        + (f"（另自动去重省略了 **{revisit_cnt}** 处重复切回镜头）" if revisit_cnt else ""),
-        "- **重点单帧 (`keyframe`)**：保留高分辨率，用于看清特写文字、物品细节与人物表情。",
-        "- **时序动作拼图 (`grid`)**：请严格按格内 `#1 → #2 → ...`（从左到右、从上到下）依时间顺序阅读；红框（如有）由三帧差分精准定位当前帧运动目标。",
-    ])
-    if token_savings:
+    if include_debug_stats and token_savings:
         t_flat = token_savings["token_models"]["gemini_1fps_flat"]
         t_tile = token_savings["token_models"]["gemini_1fps_tile768"]
         t_oai = token_savings["token_models"].get("openai_high_512")
@@ -771,29 +899,29 @@ def build_ai_prompt_markdown(
             f" | 28×28块（{_sd(t_p28['saved_pct'])}）"
         )
     if video_info.get("outro_trimmed_at") is not None:
-        lines.append(f"- **已自动跳过平台片尾页**：`{format_timestamp(video_info['outro_trimmed_at'], False)} ~ {dur}`（加 `--keep-outro` 可保留）")
+        lines.append(f"- 已跳过平台片尾：`{format_timestamp(video_info['outro_trimmed_at'], False)} ~ {dur}`")
     if top_title:
-        lines.append(f"- **画面常驻顶部标题**：`{top_title}`")
+        lines.append(f"- 画面顶部标题：`{top_title}`")
     if audio.has_audio:
-        pk_str = "、".join([f"`{format_timestamp(p.timestamp, False)}`({p.label})" for p in audio.peaks[:5]]) or "整体平稳"
-        lines.append(f"- **音轨分析**（`{audio.backend}`）：有效发声占比 `{audio.active_ratio:.0%}` | 能量突增点：{pk_str}")
+        pk_str = "、".join([f"`{format_timestamp(p.timestamp, False)}`" for p in audio.peaks[:5]]) or "整体平稳"
+        lines.append(f"- 音轨：发声占比 `{audio.active_ratio:.0%}` | 音量突增点：{pk_str}")
         if audio.saved_wav:
-            lines.append(f"- **已导出轻量音轨**：`{audio.saved_wav}`（16kHz 单声道 WAV，如需听语气/人声可直接读取）")
+            lines.append(f"- 已导出音轨：`{audio.saved_wav}`")
     if query:
-        lines.append(f"- **定向关注问题 (`--query`)**：`{query}`")
+        lines.append(f"- 关注问题：`{query}`")
 
-    lines.extend(["", "## 二、图文同步时间轴清单"])
+    lines.extend(["", "## 二、图文同步时间轴"])
     if contact_sheet_name:
-        lines.append(f"0. **`{contact_sheet_name}`** — 全片分镜总览接触表（先扫一眼掌握所有镜头切换脉络，再看下方高清单帧与拼图）")
+        lines.append(f"0. **`{contact_sheet_name}`** — 全片分镜总览接触表")
     img_no = 1
     for it in items:
         ov = cues_overlapping(cues, it.start_time, it.end_time, pad=0.25)
         sub_inline = " / ".join([c.text for c in ov])
         sub_note = f"  \n  > 同期字幕：“{sub_inline}”" if sub_inline else ""
 
-        sc_tag = _format_score_tag(it)
+        sc_tag = _format_score_tag(it) if include_debug_stats else ""
         if it.kind == "keyframe":
-            lines.append(f"{img_no}. **`{it.image_filename}`** — 重点高清单帧 | `{format_timestamp(it.start_time)}`{sc_tag} | _{it.trigger_reason}_{sub_note}")
+            lines.append(f"{img_no}. **`{it.image_filename}`** — `{format_timestamp(it.start_time)}`{sc_tag} | _{it.trigger_reason}_{sub_note}")
             img_no += 1
         elif it.kind == "grid":
             lines.append(
@@ -802,13 +930,13 @@ def build_ai_prompt_markdown(
             )
             img_no += 1
         elif it.kind == "revisit":
-            ref_txt = f"与 `{it.revisit_ref}` 相同/高度相似" if it.revisit_ref else "与前序镜头相似"
+            ref_txt = f"与 `{it.revisit_ref}` 相似" if it.revisit_ref else "与前序镜头相似"
             lines.append(
                 f"- _[去重省略] `{format_timestamp(it.start_time, False)} ~ {format_timestamp(it.end_time, False)}` "
                 f"画面切回（{ref_txt}）_{sub_note}"
             )
 
-    lines.extend(["", f"## 三、完整字幕时间轴（来源：{subtitle_source}；检测带 `{sub_band[0]:.0%}~{sub_band[1]:.0%}`）"])
+    lines.extend(["", f"## 三、字幕时间轴（{subtitle_source}）"])
     if cues:
         lines.append("```text")
         for c in cues:
@@ -819,20 +947,20 @@ def build_ai_prompt_markdown(
         lines.append(f"_（{subtitle_source}）_" + (f"  \n> 提示：{asr_hint}" if asr_hint else ""))
 
     if bm25_hits:
-        lines.extend(["", "### 🎯 双轨声韵 BM25 命中片段（字幕 + 画面花字）", "```text"])
+        lines.extend(["", "### 🎯 高相关命中时间段", "```text"])
         for rk, bh in enumerate(bm25_hits[:5], start=1):
             m_all = list(bh.get("matched_terms") or []) + [f"≈{p}" for p in (bh.get("phonetic_hits") or [])]
             lines.append(f"#{rk} [{bh['start_ts']}~{bh['end_ts']}] score={bh['score']:.2f} 命中={','.join(m_all[:4])}")
         lines.append("```")
 
     if visual_tags:
-        lines.extend(["", f"### 画面花字 / 视觉标签轨（`visual_tags`，共 {len(visual_tags)} 条）", "```text"])
+        lines.extend(["", f"### 画面花字 / 视觉文字（共 {len(visual_tags)} 条）", "```text"])
         for vt in visual_tags[:24]:
             q_mk = " 🎯" if vt.query_hits else ""
-            lines.append(f"[{format_timestamp(vt.timestamp, False)}|{vt.region}] {vt.text} ({vt.conf:.2f}){q_mk}")
+            lines.append(f"[{format_timestamp(vt.timestamp, False)}|{vt.region}] {vt.text}{q_mk}")
         lines.append("```")
 
-    if asr_corrections:
+    if include_debug_stats and asr_corrections:
         lines.extend(["", f"### 声画交叉纠偏日志（自动修正 {len(asr_corrections)} 处）", "```text"])
         for cor in asr_corrections[:16]:
             lines.append(f"[{cor['ts']}] {cor['from']} -> {cor['to']} ({cor['source']}, sim={cor['phonetic_sim']:.2f})")
@@ -841,21 +969,19 @@ def build_ai_prompt_markdown(
     if ocr_ref_cues:
         lines.extend([
             "",
-            "### 画面硬字幕参考（用于辅助纠正语音转写的专有名词/同音字）",
+            "### 画面硬字幕参考",
             "```text",
         ])
         for c in ocr_ref_cues[:30]:
             lines.append(f"[{format_timestamp(c.start, False)}] {c.text}")
         lines.append("```")
 
-    lines.extend(["", "## 四、提问区"])
-    if query:
-        lines.append(f"1. **优先回答用户问题**：{query}")
-        lines.append("2. 附简明时间线与关键视觉依据；若仍有 1~2 秒看不清，请指出起止秒数以便执行 `--zoom 起点 终点` 复看。")
-    else:
-        lines.append("1. 用简洁的时间线概括这段视频讲了什么、核心结论/反转是什么？")
-        lines.append("2. 画面中有哪些关键动作变化、特写小字或容易错过的细节？")
-        lines.append("3. 若有某个 1~2 秒区间仍需看清细节，请直接报出起止秒数以便执行 `--zoom 起点 终点` 复看。")
+    if include_debug_stats:
+        lines.extend(["", "## 四、提问区"])
+        if query:
+            lines.append(f"1. **优先回答用户问题**：{query}")
+        else:
+            lines.append("1. 用简洁的时间线概括这段视频讲了什么、核心结论/反转是什么？")
     return "\n".join(lines) + "\n"
 
 
@@ -893,6 +1019,11 @@ def process_video(
     enable_visual_tags: bool = True,
     enable_cross_correct: bool = True,
     decoder: str = "auto",
+    asr_api_url: str = "",
+    asr_api_key: str = "",
+    asr_api_model: str = "",
+    debug_stats: bool = False,
+    auto_drilldown: bool = True,
 ) -> dict:
     t0 = time.perf_counter()
     if max_images is not None and max_images < 1:
@@ -947,11 +1078,16 @@ def process_video(
     want_vtags = bool(
         enable_visual_tags
         and subtitle_mode != "none"
-        and reuse_subtitles is None
         and span_est >= 4.0
         and importlib.util.find_spec("rapidocr_onnxruntime")
     )
-    dyn_anchor_cnt = max(4, min(18, int(round(3.5 + 3.2 * math.log1p(max(0.0, span_est) / 15.0))))) if want_vtags else 0
+    if want_vtags:
+        if preset.name == "chat":
+            dyn_anchor_cnt = max(4, min(6, int(round(3.0 + span_est / 20.0))))
+        else:
+            dyn_anchor_cnt = max(4, min(18, int(round(3.5 + 3.2 * math.log1p(max(0.0, span_est) / 15.0)))))
+    else:
+        dyn_anchor_cnt = 0
     anchor_frames: List[Tuple[int, float, np.ndarray]] = []
 
     log_info(
@@ -1019,7 +1155,34 @@ def process_video(
     top_title = ""
     asr_hint = ""
     has_local_asr = any(importlib.util.find_spec(m) for m in ("faster_whisper", "whisper", "funasr_onnx"))
+    has_ext_asr = bool((asr_api_url or os.environ.get("VD_ASR_API_URL") or "").strip())
+    has_any_asr = has_local_asr or has_ext_asr
     used_asr_primary = False
+
+    def _run_asr_pipeline(enable_vad_gate_now: bool, hw_list: Sequence[str]) -> Tuple[List[SubtitleCue], str]:
+        if has_ext_asr:
+            if enable_vad_gate_now:
+                has_sp, sp_sec, vad_m = _check_speech_presence_wav(tmp_wav)
+                if not has_sp:
+                    log_info(f"      [ASR] 前置人声门控 ({vad_m}) 仅检出 {sp_sec:.2f}s 疑似语音，跳过外部 ASR 请求。")
+                    return [], ""
+            ext_cues, ext_src = try_external_asr_api(
+                tmp_wav,
+                max_time=content_end,
+                api_url=asr_api_url,
+                api_key=asr_api_key,
+                api_model=asr_api_model,
+                lang=asr_lang,
+                time_offset=audio_offset,
+            )
+            if ext_cues:
+                return ext_cues, ext_src
+        if has_local_asr:
+            return try_local_asr(
+                tmp_wav, max_time=content_end, lang=asr_lang, device=device, asr_model=asr_model,
+                time_offset=audio_offset, enable_vad_gate=enable_vad_gate_now, hotwords=hw_list,
+            )
+        return [], ""
 
     if anchor_frames:
         visual_tags, visual_hotwords = extract_visual_tags_from_anchors(
@@ -1060,23 +1223,21 @@ def process_video(
         r_hi = float(re_val) if re_val is not None else content_end
         cues = [c for c in cues if min(c.end, r_hi) - max(c.start, r_lo) > 0.05]
 
-    # ASR 优先路径（--asr prefer，或较长口播视频跳过海量 OCR 直出完整转写）
+    # ASR 优先路径（--asr prefer、已配极速外部 ASR 的 chat 模式、或较长口播视频跳过海量 OCR 直出完整转写）
     prefer_asr_now = (
         not reused_sub_loaded
         and not cues
         and subtitle_mode == "auto"
         and wav_created
-        and has_local_asr
+        and has_any_asr
         and (
             (asr_mode == "prefer" and audio.active_ratio >= 0.12)
+            or (asr_mode == "auto" and has_ext_asr and preset.name == "chat" and audio.has_audio and audio.active_ratio >= 0.12)
             or (asr_mode == "auto" and effective_span >= 240.0 and audio.has_audio and audio.active_ratio >= 0.30)
         )
     )
     if prefer_asr_now:
-        asr_cues, asr_src = try_local_asr(
-            tmp_wav, max_time=content_end, lang=asr_lang, device=device, asr_model=asr_model,
-            time_offset=audio_offset, hotwords=visual_hotwords,
-        )
+        asr_cues, asr_src = _run_asr_pipeline(enable_vad_gate_now=True, hw_list=visual_hotwords)
         if asr_cues:
             cues, sub_source = asr_cues, asr_src
             used_asr_primary = True
@@ -1095,13 +1256,13 @@ def process_video(
             hard_cues_raw = hard_cues
             cues, sub_source = hard_cues, hard_src
 
-    # 本地 ASR 兜底 & OCR+ASR 协同补全（高发声视频硬字幕残缺时自动互补，保留 OCR 供专有名词纠偏）
+    # 本地/外部 ASR 兜底 & OCR+ASR 协同补全（高发声视频硬字幕残缺时自动互补，保留 OCR 供专有名词纠偏）
     need_asr_augment = (
         (not reused_sub_loaded)
         and asr_mode == "auto"
         and subtitle_mode == "auto"
         and bool(hard_cues_raw)
-        and has_local_asr
+        and has_any_asr
         and should_augment_ocr_with_asr(hard_cues_raw, audio, effective_span)
     )
     should_asr = (not reused_sub_loaded) and (
@@ -1112,17 +1273,14 @@ def process_video(
     )
     if should_asr and wav_created:
         if need_asr_augment:
-            log_info(f"      [字幕协同] 检测到高发声视频硬字幕 OCR 仅覆盖 {len(hard_cues_raw)} 条，自动启用本地 ASR 补全并保留 OCR 参考 ...")
+            log_info(f"      [字幕协同] 检测到高发声视频硬字幕 OCR 仅覆盖 {len(hard_cues_raw)} 条，自动启用 ASR 补全并保留 OCR 参考 ...")
         combined_hw = list(visual_hotwords)
         extra_hw_src = ([top_title] if top_title else []) + [c.text for c in hard_cues_raw[:40]]
         if extra_hw_src:
             for hw in extract_hotwords_from_texts(extra_hw_src, max_words=16):
                 if hw not in combined_hw:
                     combined_hw.append(hw)
-        asr_cues, asr_src = try_local_asr(
-            tmp_wav, max_time=content_end, lang=asr_lang, device=device, asr_model=asr_model,
-            time_offset=audio_offset, enable_vad_gate=(asr_mode != "force"), hotwords=combined_hw,
-        )
+        asr_cues, asr_src = _run_asr_pipeline(enable_vad_gate_now=(asr_mode != "force"), hw_list=combined_hw)
         if asr_cues:
             if hard_cues_raw:
                 ocr_ref_cues = [c for c in hard_cues_raw if score_ocr_candidate(c.text) >= 5.0]
@@ -1132,10 +1290,10 @@ def process_video(
             cues = asr_cues
             used_asr_primary = True
         elif audio.has_audio and not cues:
-            if has_local_asr:
-                asr_hint = "已运行本地 ASR，但未检出有效人声字幕（可能为纯音乐/环境音，或模型加载受限；可加 `--save-audio` 导出音轨复核）。"
+            if has_any_asr:
+                asr_hint = "已运行 ASR，但未检出有效人声字幕（可能为纯音乐/环境音；可加 `--save-audio` 导出音轨复核）。"
             else:
-                asr_hint = "检测到有效音轨但未安装本地 ASR；若该视频依赖口播/对话，可安装 `pip install faster-whisper`（或加 `--save-audio` 导出音轨供模型直接听）。"
+                asr_hint = "检测到有效音轨但未配置 ASR；可安装 `pip install faster-whisper` 或配置环境变量 `VD_ASR_API_URL` 接入极速语音接口。"
 
     # 声画交叉纠偏闭环：低置信度词微回查 (<=12 帧) + 模糊声韵骨架编辑距离对齐
     if enable_cross_correct and used_asr_primary and cues:
@@ -1239,17 +1397,38 @@ def process_video(
         chapters_json_path = output_dir / "chapters.json"
         chapters_json_path.write_text(json.dumps(chapters_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        img_abs = [str(images_dir / fn) for fn in sheet_files]
-        extracted_frames_total = len(chapters)
+        auto_drill_name = ""
+        if auto_drilldown and query.strip() and bm25_hits and float(bm25_hits[0].get("score", 0.0)) >= 1.5:
+            top_h = bm25_hits[0]
+            ds, de = float(top_h["start"]), float(top_h["end"])
+            if de > ds:
+                n_dd = 6
+                dd_ts = [round(ds + (de - ds) * (k + 0.5) / n_dd, 3) for k in range(n_dd)]
+                dd_fps = max(1.0, float(video_info.get("native_fps") or 25.0))
+                dd_entries = [(max(0, int(round(t * dd_fps))), f"#{k + 1} {format_timestamp(t, False)}") for k, t in enumerate(dd_ts)]
+                dd_out = images_dir / "auto_drilldown_top1.jpg"
+                saved_dd = render_contact_sheet(
+                    video_path, dd_entries, dd_out,
+                    header_title=f"自动聚焦 {top_h['start_ts']}~{top_h['end_ts']}",
+                    is_vertical=bool(video_info.get("is_vertical")),
+                )
+                if saved_dd is not None:
+                    auto_drill_name = saved_dd.name
+                    log_info(f"      [自动下钻] 已针对 Top1 命中段 ({top_h['start_ts']}~{top_h['end_ts']}) 顺带抽出聚焦拼图: {auto_drill_name}")
+
+        img_list_all = list(sheet_files) + ([auto_drill_name] if auto_drill_name else [])
+        img_abs = [str(images_dir / fn) for fn in img_list_all]
+        extracted_frames_total = len(chapters) + (4 if auto_drill_name else 0)
         frame_reduction_pct = round(max(0.0, (1.0 - extracted_frames_total / denom_frames) * 100.0), 2)
 
         overview_md_draft = build_index_overview_markdown(
             video_path, video_info, preset, chapters, sheet_files, cues, sub_source, ocr_ref_cues, audio,
             query=query, asr_hint=asr_hint, subtitles_srt_path=subtitles_srt_str, inline_all_subs=inline_all_subs,
             visual_tags=visual_tags, asr_corrections=asr_corrections, bm25_hits=bm25_hits,
+            include_debug_stats=debug_stats, auto_drilldown_image=auto_drill_name,
         )
         token_savings = estimate_vlm_token_savings(
-            video_path, video_info, [images_dir / fn for fn in sheet_files],
+            video_path, video_info, [images_dir / fn for fn in img_list_all],
             overview_md_draft, extracted_frames_total, has_audio=audio.has_audio,
         )
         overview_md = build_index_overview_markdown(
@@ -1257,10 +1436,18 @@ def process_video(
             query=query, asr_hint=asr_hint, token_savings=token_savings, subtitles_srt_path=subtitles_srt_str,
             inline_all_subs=inline_all_subs,
             visual_tags=visual_tags, asr_corrections=asr_corrections, bm25_hits=bm25_hits,
+            include_debug_stats=debug_stats, auto_drilldown_image=auto_drill_name,
         )
         overview_path = output_dir / "overview.md"
         overview_path.write_text(overview_md, encoding="utf-8")
         prompt_path.write_text(overview_md, encoding="utf-8")
+
+        notes_path = output_dir / "notes.md"
+        notes_md = build_human_notes_markdown(
+            video_path.name, video_info, [], cues, visual_tags=visual_tags,
+            contact_sheets=img_list_all, top_title=top_title,
+        )
+        notes_path.write_text(notes_md, encoding="utf-8")
 
         comp_chart_path_str = ""
         if comparison_chart:
@@ -1307,18 +1494,20 @@ def process_video(
             "top_title": top_title,
             "query": query,
             "query_terms": query_terms,
-            "max_images_budget": len(sheet_files),
-            "images_count": len(sheet_files),
+            "max_images_budget": len(img_list_all),
+            "images_count": len(img_list_all),
             "contact_sheets": sheet_files,
-            "contact_sheet_paths": img_abs,
+            "contact_sheet_paths": [str(images_dir / fn) for fn in sheet_files],
+            "auto_drilldown_image": str(images_dir / auto_drill_name) if auto_drill_name else "",
             "extracted_frames_total": extracted_frames_total,
             "estimated_frame_reduction_pct": frame_reduction_pct,
             "dedup_revisits_skipped": 0,
-            "images": sheet_files,
+            "images": img_list_all,
             "image_paths": img_abs,
             "chapters_count": len(chapters),
             "chapters_json": str(chapters_json_path),
             "overview_markdown": str(overview_path),
+            "notes_markdown": str(notes_path),
             "subtitles_count": len(cues),
             "subtitles_srt": subtitles_srt_str,
             "ocr_reference_count": len(ocr_ref_cues),
@@ -1394,7 +1583,7 @@ def process_video(
     rendered_img_count = sum(1 for it in rendered if it.image_filename)
     skip_cs_short_range = bool(has_range and effective_span < 180.0 and rendered_img_count >= 8)
     contact_sheet_name = ""
-    if enable_contact_sheet and preset.name != "slides" and (not skip_cs_for_budget) and (not skip_cs_short_range):
+    if enable_contact_sheet and preset.name not in ("slides", "chat") and (not skip_cs_for_budget) and (not skip_cs_short_range):
         cs = build_shot_overview_sheet(video_path, metrics, video_info, preset, images_dir)
         if cs:
             contact_sheet_name = cs
@@ -1402,7 +1591,7 @@ def process_video(
     elif skip_cs_short_range and enable_contact_sheet:
         log_info(f"      [总览表] 短 --range 区间 ({effective_span:.0f}s) 已有 {rendered_img_count} 张主图，自动跳过冗余接触表省流。")
 
-    log_info("[4/4] 生成图文同步 AI 导读包" + ("（+ 声画诊断图）" if debug_plot else "") + " ...")
+    log_info("[4/4] 生成纯净 AI 剧本与人类图文笔记 notes.md" + ("（+ 声画诊断图）" if debug_plot else "") + " ...")
     diag_plot_str = ""
     if debug_plot:
         dp_path = output_dir / "motion_curve.png"
@@ -1424,6 +1613,7 @@ def process_video(
         video_path.name, video_info, preset, rendered, cues, sub_source, top_title, sub_band, audio,
         query=query, asr_hint=asr_hint, contact_sheet_name=contact_sheet_name, ocr_ref_cues=ocr_ref_cues,
         visual_tags=visual_tags, asr_corrections=asr_corrections, bm25_hits=bm25_hits, weights_profile=weights_profile,
+        include_debug_stats=debug_stats,
     )
     token_savings = estimate_vlm_token_savings(
         video_path, video_info, all_out_img_paths,
@@ -1434,8 +1624,16 @@ def process_video(
         query=query, asr_hint=asr_hint, contact_sheet_name=contact_sheet_name, ocr_ref_cues=ocr_ref_cues,
         token_savings=token_savings,
         visual_tags=visual_tags, asr_corrections=asr_corrections, bm25_hits=bm25_hits, weights_profile=weights_profile,
+        include_debug_stats=debug_stats,
     )
     prompt_path.write_text(prompt_md, encoding="utf-8")
+
+    notes_path = output_dir / "notes.md"
+    notes_md = build_human_notes_markdown(
+        video_path.name, video_info, rendered, cues, visual_tags=visual_tags,
+        contact_sheets=cs_list, top_title=top_title,
+    )
+    notes_path.write_text(notes_md, encoding="utf-8")
 
     comp_chart_path_str = ""
     if comparison_chart:
@@ -1494,6 +1692,8 @@ def process_video(
         "chapters_count": 0,
         "chapters_json": "",
         "overview_markdown": "",
+        "notes_markdown": str(notes_path),
+        "auto_drilldown_image": "",
         "subtitles_count": len(cues),
         "subtitles_srt": subtitles_srt_str,
         "ocr_reference_count": len(ocr_ref_cues),
@@ -1542,51 +1742,60 @@ def process_video(
 def main() -> None:
     global _LOG_TO_STDERR
     parser = argparse.ArgumentParser(
-        description="Video-AI-Digest v5.0：纯本地确定性视频取证与分层检索引擎（PyAV 真实 PTS 解码、声画交叉纠偏、花字轨、双轨声韵 BM25、可解释打分器与 MMR 选帧）"
+        description="Video-AI-Digest v5.1：专为 AI 群聊助手 / AI 养成与多模态 Agent 打造的超省钱极速看视频引擎"
     )
-    parser.add_argument("target", nargs="?", type=str, help="输入视频路径、包含多个视频的文件夹路径，或网页链接 (http/https)")
+    parser.add_argument("target", nargs="?", type=str, help="视频路径、视频目录，或抖音/B站/小红书分享口令/网页链接")
     parser.add_argument("-o", "--output", type=Path, default=None, help="输出目录（默认 output/<视频名>）")
-    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "short", "vlog", "long", "slides"], help="场景预设（新增 slides PPT/网课翻页模式）")
-    parser.add_argument("--mode", type=str, default="auto", choices=["auto", "digest", "index"], help="输出模式：auto（按时长与信息密度平滑自适应）| digest（精读浓缩）| index（长视频章节总览）")
-    parser.add_argument("--range", nargs=2, type=str, metavar=("START", "END"), default=None, help="仅处理指定时间区间（支持秒数、MM:SS 或 HH:MM:SS，适合长视频下钻精读）")
-    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="推理加速设备（默认 auto：有可用 CUDA 自动加速并安全回退 CPU）")
-    parser.add_argument("--max-images", type=int, default=None, help="覆盖预设的最大输出图片数")
-    parser.add_argument("--token-budget", type=int, default=None, help="视觉 Token 预算上限（按 768 瓦片口径 >=258，超限时自动降档单帧并按性价比裁剪）")
-    parser.add_argument("--sample-fps", type=float, default=None, help="覆盖动态平滑计算的扫描帧率")
-    parser.add_argument("--grid", type=str, default=None, choices=["auto", "2x2", "2x3", "2x4", "3x2", "3x3", "4x3"], help="覆盖动作拼图布局")
-    parser.add_argument("--no-contact-sheet", action="store_true", help="关闭快剪/中长视频自动附加的全片分镜总览接触表")
-    parser.add_argument("--reuse-subtitles", type=Path, default=None, help="复用已有 SRT/VTT 字幕文件或首层输出目录（--range 下钻时跳过重跑 OCR/ASR）")
-    parser.add_argument("--inline-all-subs", action="store_true", help="index 模式下强制在 overview.md 展开全部字幕（默认 >120 条自动折叠，全量留存 subtitles.srt）")
-    parser.add_argument("--comparison-chart", action="store_true", help="生成原始视频 vs 预处理的多口径 Token/体积/帧数/像素对比图 optimization_comparison.png")
-    parser.add_argument("--debug-plot", action="store_true", help="生成声画动态诊断曲线图 motion_curve.png（默认关闭以省去 ~1.2s matplotlib 冷启动耗时）")
-    parser.add_argument("--query", type=str, default="", help="按用户问题定向加权抽帧（支持中英文关键词与字幕锚点加权）")
-    parser.add_argument("--subtitle-mode", type=str, default="auto", choices=["auto", "sidecar", "soft", "hard", "none"], help="字幕提取模式")
-    parser.add_argument("--subtitle-band", type=str, default=None, help="手动指定硬字幕纵向比例范围，如 0.58,0.82")
-    parser.add_argument("--no-top-title", action="store_true", help="关闭短视频顶部常驻大标题提取")
-    parser.add_argument("--keep-outro", action="store_true", help="保留末尾平台黑/白屏引导片尾页")
-    parser.add_argument("--no-audio", action="store_true", help="关闭音频能量分析")
-    parser.add_argument("--save-audio", action="store_true", help="在输出目录保留 16kHz 单声道 audio_16k.wav")
-    parser.add_argument("--asr", type=str, default="auto", choices=["auto", "prefer", "off", "force"], help="本地 ASR 策略：auto（无字幕或硬字幕残缺时自动互补）| prefer（优先口播转写）| force | off")
-    parser.add_argument("--asr-model", type=str, default="auto", choices=["auto", "tiny", "base", "small", "medium", "turbo", "large-v3-turbo"], help="faster-whisper 模型尺寸（默认 auto：GPU>=6GB 优先复用已缓存 large-v3-turbo，否则平滑复用已缓存 small）")
-    parser.add_argument("--asr-lang", type=str, default="zh", help="ASR 语言代码（默认 zh，可设 auto/en）")
-    parser.add_argument("--ocr-lang", type=str, default="zh-Hans-CN", help="Windows OCR 语言标签")
-    parser.add_argument("--no-roi-box", action="store_true", help="关闭动作网格图内的三帧差分红框")
-    parser.add_argument("--weights", type=str, default="auto", help="重点打分器权重：预设名 (auto/balanced/short/vlog/long/slides/food/action/talk) 或 k=v 覆盖 (如 motion=0.4,tags=0.3)")
-    parser.add_argument("--mmr-lambda", type=float, default=0.68, help="MMR 去重选帧平衡系数 [0.1~1.0]（越大越偏重点分，越小越强调视觉多样性，默认 0.68）")
-    parser.add_argument("--no-visual-tags", action="store_true", help="关闭稀疏全幅 OCR 非底部花字轨提取")
-    parser.add_argument("--no-cross-correct", action="store_true", help="关闭 ASR 低置信度词微回查与声画交叉纠偏")
-    parser.add_argument("--decoder", type=str, default="auto", choices=["auto", "pyav", "opencv"], help="视频扫描解码后端（默认 auto 优先 PyAV 真实 PTS）")
-
+    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "chat", "short", "vlog", "long", "slides"], help="场景预设：chat（群聊/养成极速1~3图，零人设污染）| auto | short | vlog | long | slides")
+    parser.add_argument("--query", type=str, default="", help="按用户提问聚焦抽帧与检索（支持中英文与同音近音命中）")
+    parser.add_argument("--max-images", type=int, default=None, help="最大输出图片数（群聊/中转站建议 1~3）")
+    parser.add_argument("--mode", type=str, default="auto", choices=["auto", "digest", "index"], help="输出模式：auto | digest（浓缩精读）| index（长视频章节总览）")
+    parser.add_argument("--range", nargs=2, type=str, metavar=("START", "END"), default=None, help="只看指定时间区间（如 03:45 06:15）")
     parser.add_argument(
         "--zoom", nargs=2, type=str, action="append", metavar=("START", "END"),
-        help="放大镜精读模式：导出 [START, END] 高清拼图（支持秒数、MM:SS 或 HH:MM:SS，可重复传入多个区间）",
+        help="局部放大镜：导出 [START, END] 高清拼图（支持多次传入）",
     )
-    parser.add_argument("--zoom-frames", type=int, default=8, help="每个放大镜区间抽取帧数（默认 8）")
-    parser.add_argument("--zoom-crop", type=str, default=None, help="放大镜局部空间裁剪框（归一化 x1,y1,x2,y2，如 0.1,0.75,0.9,0.99 看底部小字）")
-    parser.add_argument("--zoom-raw", action="store_true", help="放大镜模式同时保存单张无损原帧")
+    parser.add_argument("--zoom-crop", type=str, default=None, help="放大镜局部裁剪框（归一化 x1,y1,x2,y2）")
+    parser.add_argument("--json", action="store_true", help="向 stdout 输出紧凑 JSON 句柄（<30行，适合 Bot/Agent）")
+    parser.add_argument("--check-env", action="store_true", help="检查本地环境、GPU 与可选组件状态")
 
-    parser.add_argument("--json", action="store_true", help="仅向 stdout 输出紧凑 JSON 结果（日志输出到 stderr，适合 Agent 调用）")
-    parser.add_argument("--check-env", action="store_true", help="检查本地内置能力与可选增强依赖状态")
+    api_grp = parser.add_argument_group("语音转写与在线链接（无显卡小服务器推荐）")
+    api_grp.add_argument("--asr", type=str, default="auto", choices=["auto", "prefer", "off", "force"], help="ASR 策略：auto | prefer | force | off")
+    api_grp.add_argument("--asr-api-url", type=str, default="", help="外部 OpenAI 兼容语音转写接口 URL（或设环境变量 VD_ASR_API_URL，如硅基流动免费 SenseVoice）")
+    api_grp.add_argument("--asr-api-key", type=str, default="", help="外部语音转写接口 API Key（或设环境变量 VD_ASR_API_KEY）")
+    api_grp.add_argument("--asr-api-model", type=str, default="", help="外部语音转写模型名（默认 FunAudioLLM/SenseVoiceSmall，或设 VD_ASR_API_MODEL）")
+    api_grp.add_argument("--asr-model", type=str, default="auto", choices=["auto", "tiny", "base", "small", "medium", "turbo", "large-v3-turbo"], help="本地 faster-whisper 模型尺寸（默认 auto）")
+    api_grp.add_argument("--asr-lang", type=str, default="zh", help="ASR 语言代码（默认 zh，可设 auto/en）")
+    api_grp.add_argument("--cookies-from-browser", type=str, default="", help="yt-dlp 读取浏览器 Cookie（如 edge/chrome，解决抖音/小红书风控）")
+
+    adv_grp = parser.add_argument_group("高级调参与调试选项（一般无需手动指定）")
+    adv_grp.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="本地推理加速设备")
+    adv_grp.add_argument("--token-budget", type=int, default=None, help="视觉 Token 预算上限（按 768 瓦片口径 >=258）")
+    adv_grp.add_argument("--sample-fps", type=float, default=None, help="覆盖动态扫描帧率")
+    adv_grp.add_argument("--grid", type=str, default=None, choices=["auto", "2x2", "2x3", "2x4", "3x2", "3x3", "4x3"], help="覆盖动作拼图布局")
+    adv_grp.add_argument("--no-contact-sheet", action="store_true", help="关闭附加分镜总览接触表")
+    adv_grp.add_argument("--reuse-subtitles", type=Path, default=None, help="复用已有 SRT/VTT 字幕文件或首层输出目录")
+    adv_grp.add_argument("--inline-all-subs", action="store_true", help="index 模式强制展开全部字幕")
+    adv_grp.add_argument("--no-auto-drilldown", action="store_true", help="关闭 index 模式带 --query 时的自动 Top-1 聚焦拼图")
+    adv_grp.add_argument("--debug-stats", action="store_true", help="在导读 Markdown 中附加 5 口径 Token 估算与 0~100 评分拆解（默认关闭以防污染 AI 上下文）")
+    adv_grp.add_argument("--json-full", action="store_true", help="配合 --json 输出全量 manifest.json（默认仅输出紧凑句柄）")
+    adv_grp.add_argument("--comparison-chart", action="store_true", help="生成多口径优化对比图 optimization_comparison.png")
+    adv_grp.add_argument("--debug-plot", action="store_true", help="生成声画动态诊断曲线图 motion_curve.png")
+    adv_grp.add_argument("--subtitle-mode", type=str, default="auto", choices=["auto", "sidecar", "soft", "hard", "none"], help="字幕提取模式")
+    adv_grp.add_argument("--subtitle-band", type=str, default=None, help="手动指定硬字幕纵向比例范围，如 0.58,0.82")
+    adv_grp.add_argument("--no-top-title", action="store_true", help="关闭短视频顶部常驻大标题提取")
+    adv_grp.add_argument("--keep-outro", action="store_true", help="保留末尾平台片尾页")
+    adv_grp.add_argument("--no-audio", action="store_true", help="关闭音频能量分析")
+    adv_grp.add_argument("--save-audio", action="store_true", help="在输出目录保留 16kHz 单声道 audio_16k.wav")
+    adv_grp.add_argument("--ocr-lang", type=str, default="zh-Hans-CN", help="Windows OCR 语言标签")
+    adv_grp.add_argument("--no-roi-box", action="store_true", help="关闭动作网格图内的三帧差分红框")
+    adv_grp.add_argument("--weights", type=str, default="auto", help="重点打分器权重预设或 k=v 覆盖")
+    adv_grp.add_argument("--mmr-lambda", type=float, default=0.68, help="MMR 去重选帧平衡系数 [0.1~1.0]")
+    adv_grp.add_argument("--no-visual-tags", action="store_true", help="关闭非底部画面花字轨提取")
+    adv_grp.add_argument("--no-cross-correct", action="store_true", help="关闭声画交叉纠偏")
+    adv_grp.add_argument("--decoder", type=str, default="auto", choices=["auto", "pyav", "opencv"], help="视频扫描解码后端")
+    adv_grp.add_argument("--zoom-frames", type=int, default=8, help="每个放大镜区间抽取帧数（默认 8）")
+    adv_grp.add_argument("--zoom-raw", action="store_true", help="放大镜模式同时保存单张无损原帧")
 
     args = parser.parse_args()
     _LOG_TO_STDERR = bool(args.json)
@@ -1657,11 +1866,17 @@ def main() -> None:
         except ValueError as exc:
             parser.error(f"--zoom 参数无效: {exc}")
 
-    # 1. URL 链接输入
-    is_url = bool(re.match(r"^https?://", args.target.strip(), flags=re.IGNORECASE))
+    # 1. URL 链接或抖音/B站/小红书群聊分享口令输入
+    extracted_url = extract_url_from_text(args.target)
+    target_path_probe = Path(args.target)
+    is_url = bool(extracted_url and not target_path_probe.exists())
     if is_url:
         base_out = args.output.resolve() if args.output else (Path.cwd() / "output" / "url_video")
-        video_path = download_video_url(args.target.strip(), base_out)
+        video_path = download_video_url(
+            extracted_url or args.target.strip(),
+            base_out,
+            cookies_from_browser=args.cookies_from_browser or None,
+        )
         targets = [video_path]
         is_batch = False
     else:
@@ -1750,6 +1965,11 @@ def main() -> None:
                 enable_visual_tags=not args.no_visual_tags,
                 enable_cross_correct=not args.no_cross_correct,
                 decoder=args.decoder,
+                asr_api_url=args.asr_api_url,
+                asr_api_key=args.asr_api_key,
+                asr_api_model=args.asr_api_model,
+                debug_stats=args.debug_stats,
+                auto_drilldown=not args.no_auto_drilldown,
             )
             summaries.append(s)
         except Exception as exc:
@@ -1783,7 +2003,11 @@ def main() -> None:
         (batch_root / "batch_index.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
     if args.json:
-        print(json.dumps(summaries if is_batch else summaries[0], ensure_ascii=False, indent=2))
+        if args.json_full:
+            out_obj = summaries if is_batch else summaries[0]
+        else:
+            out_obj = [build_compact_json_payload(s) for s in summaries] if is_batch else build_compact_json_payload(summaries[0])
+        print(json.dumps(out_obj, ensure_ascii=False, indent=2))
     else:
         for s in summaries:
             if s.get("status") == "error":
@@ -1797,6 +2021,8 @@ def main() -> None:
             if s.get("mode") == "index":
                 print(f"章节索引   : 共 {s.get('chapters_count', 0)} 章 -> {s.get('chapters_json', '')}")
                 print(f"总览接触表 : {s.get('contact_sheets', [])}")
+                if s.get("auto_drilldown_image"):
+                    print(f"自动聚焦图 : {s['auto_drilldown_image']}")
             else:
                 print(f"生成图片数 : {s['images_count']} 张（精选 {s.get('extracted_frames_total', 0)} 帧，去重省略 {s['dedup_revisits_skipped']} 处回切）")
                 print(f"图片列表   : {s['images']}")
@@ -1813,7 +2039,7 @@ def main() -> None:
                 print(f"声画纠偏   : 自动修正 {s['asr_corrections_count']} 处同音/近音词")
             if s.get("bm25_hits"):
                 b0 = s["bm25_hits"][0]
-                print(f"双轨BM25   : 命中 {len(s['bm25_hits'])} 个滑窗 (Top1: {b0['start_ts']}~{b0['end_ts']}, score={b0['score']:.2f})")
+                print(f"双轨BM25   : 命中 {len(s['bm25_hits'])} 个合并区间 (Top1: {b0['start_ts']}~{b0['end_ts']}, score={b0['score']:.2f})")
             if s["asr_hint"]:
                 print(f"ASR 提示   : {s['asr_hint']}")
             ts = s.get("token_savings")
@@ -1830,7 +2056,5 @@ def main() -> None:
             if s.get("comparison_chart"):
                 print(f"优化对比图 : {s['comparison_chart']}")
             print(f"AI 导读文档: {s['prompt_markdown']}")
-
-
-if __name__ == "__main__":
-    main()
+            if s.get("notes_markdown"):
+                print(f"图文笔记   : {s['notes_markdown']}")

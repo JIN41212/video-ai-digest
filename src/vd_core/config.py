@@ -48,6 +48,29 @@ class PresetConfig:
 
 
 PRESETS: Dict[str, PresetConfig] = {
+    "chat": PresetConfig(
+        name="chat",
+        label="AI 群聊/养成极速低费模式（1~3 张高密度漫画分镜图 + 零人设污染剧本，适配中转站限图数与秒回群聊）",
+        sample_fps=6.0,
+        max_images=2,
+        grid_spec="auto",
+        auto_subtitle_band=True,
+        default_sub_band=(0.58, 0.90),
+        extract_top_title=True,
+        top_title_band=(0.04, 0.22),
+        global_dedup=True,
+        dedup_threshold=0.14,
+        scene_cut_threshold=0.32,
+        abs_motion_floor=0.024,
+        min_burst_duration=0.40,
+        min_roi_ratio=0.005,
+        subtitle_guided=True,
+        trim_platform_outro=True,
+        min_grid_span=1.2,
+        min_gap_to_fill=2.5,
+        audio_guided=True,
+        allow_grids=True,
+    ),
     "short": PresetConfig(
         name="short",
         label="短视频模式（抖音/小红书/B站：高采样、竖屏适配、去片尾、自动字幕带、顶部标题、声画联动、全局去重）",
@@ -145,6 +168,9 @@ PLATFORM_NOISE_PATTERNS = (
     r"快手号", r"快手搜索", r"小红书号", r"小红书搜索", r"视频号", r"微信搜索",
     r"bilibili", r"哔哩哔哩", r"一键三连", r"剪映", r"capcut", r"tiktok",
     r"^(?:抖音|快手|小红书|微信|微博|b站|西瓜视频|好看视频|腾讯视频|爱奇艺|优酷|kuaishou)$",
+    r"^\d{1,2}:\d{2}(?::\d{2})?$",
+    r"^\d{5,}$",
+    r"^(?:5g|4g|3g|wifi|hd|uhd|4k|hdr|raw|live|pro|let|0\.5x|1x|2x|3x|5x|\d{1,3}%)$",
 )
 
 HIGHLIGHT_KEYWORDS = (
@@ -169,6 +195,7 @@ SCORE_WEIGHT_KEYS: Tuple[str, ...] = ("visual", "motion", "audio", "subtitle", "
 
 SCORE_WEIGHT_PRESETS: Dict[str, Dict[str, float]] = {
     "balanced": {"visual": 0.24, "motion": 0.22, "audio": 0.14, "subtitle": 0.18, "tags": 0.12, "query": 0.10},
+    "chat":     {"visual": 0.26, "motion": 0.24, "audio": 0.12, "subtitle": 0.16, "tags": 0.14, "query": 0.08},
     "short":    {"visual": 0.22, "motion": 0.26, "audio": 0.15, "subtitle": 0.15, "tags": 0.14, "query": 0.08},
     "vlog":     {"visual": 0.24, "motion": 0.22, "audio": 0.14, "subtitle": 0.18, "tags": 0.12, "query": 0.10},
     "long":     {"visual": 0.22, "motion": 0.14, "audio": 0.12, "subtitle": 0.24, "tags": 0.16, "query": 0.12},

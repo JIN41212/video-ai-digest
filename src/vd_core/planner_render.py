@@ -275,6 +275,11 @@ def compute_adaptive_max_images(
     """未手动指定 --max-images 时，根据有效时长与镜头切换密度温和扩容图片预算"""
     base = preset.max_images
     total_cuts = hard_cuts + soft_cuts
+    if preset.name == "chat":
+        # 群聊/养成模式严控预算：<=20s 保持基础张数(默认2)，稍长中片最多温和升到 3 张，绝不打爆 API
+        if content_duration >= 45.0 or total_cuts >= 14:
+            return min(3, max(base, 2) + 1)
+        return max(1, min(3, base))
     if preset.name == "short":
         bonus = (
             (1 if content_duration >= 28.0 else 0)
@@ -298,6 +303,178 @@ def compute_adaptive_max_images(
     return min(18, base + max(dur_bonus, cut_bonus))
 
 
+def plan_chat_digest(
+    metrics: Sequence[FrameMetric],
+    video_info: dict,
+    cues: Sequence[SubtitleCue],
+    audio: AudioAnalysis,
+    preset: PresetConfig,
+    max_images: int = 2,
+    grid_spec: str = "auto",
+    visual_tags: Sequence[VisualTag] = (),
+    bm25_hits: Sequence[dict] = (),
+) -> List[DigestItem]:
+    """
+    专为 AI 群聊助手 / AI 养成设计的极速低费选帧规划器（硬控 1~3 张图看懂全片与反转）：
+    - 第 1 张：全片高密度时序漫画拼图（3×3 横屏 9 格 / 2×4 竖屏 8 格），强制保开头铺垫 +
+      高能动作/切镜/花字中段 + 结尾最后 1.5s 反转定格，让 AI 一张图看懂整个故事与笑点；
+    - 第 2~N 张（max_images >= 2）：按视觉差异与重点度补充 1~2 张高清特写单帧（看清花字/表情/反转细节）。
+    """
+    if not metrics:
+        return []
+    budget = max(1, int(max_images))
+    clean = [m for m in metrics if not m.is_blur] or list(metrics)
+    vw = int(video_info.get("width") or 1280)
+    vh = int(video_info.get("height") or 720)
+    t_start = clean[0].timestamp
+    t_end = clean[-1].timestamp
+    span = max(0.1, t_end - t_start)
+
+    # 1) 全片时序漫画分镜拼图：强制覆盖全片节奏 + 结尾反转
+    rows, cols = choose_optimal_grid_layout(vw, vh, len(clean), grid_spec=grid_spec)
+    target_cells = min(len(clean), rows * cols)
+    if target_cells < 2:
+        rep = pick_sharpest_metric(clean)
+        return [DigestItem(
+            kind="keyframe",
+            start_time=rep.timestamp,
+            end_time=rep.timestamp,
+            frame_indices=[rep.frame_idx],
+            timestamps=[rep.timestamp],
+            anchor_hist=rep.hist,
+            description="视频清晰代表帧",
+            trigger_reason="极短视频单帧",
+            priority_score=5.0,
+            high_detail=True,
+            score_100=85.0,
+        )]
+
+    # 按时间均匀切分为 target_cells 个时间槽，每槽挑信息量最高且最清晰的一帧；
+    # 槽 0 靠前保开头，最后一槽锁定在末尾 1.5s 内保结局反转！
+    grid_metrics: List[FrameMetric] = []
+    used_fidxs: Set[int] = set()
+    slot_step = span / float(target_cells)
+
+    def _slot_importance(m: FrameMetric) -> float:
+        ov_q = 1.0 if any(c.query_hits and c.start - 0.4 <= m.timestamp <= c.end + 0.4 for c in cues) else 0.0
+        ov_kw = 0.6 if any(c.is_highlight and c.start - 0.3 <= m.timestamp <= c.end + 0.3 for c in cues) else 0.0
+        ov_vt = 0.7 if any(abs(vt.timestamp - m.timestamp) <= 1.2 for vt in visual_tags) else 0.0
+        ov_ap = 0.5 if audio_peaks_in(audio, m.timestamp - 0.35, m.timestamp + 0.35, pad=0.0) else 0.0
+        return (
+            1.4 * float(m.hist_diff)
+            + 2.5 * float(m.local_motion)
+            + 2.0 * float(m.dwell_change)
+            + ov_q + ov_kw + ov_vt + ov_ap
+            + 0.25 * float(getattr(m, "quality_score", 0.5))
+        )
+
+    for s_idx in range(target_cells):
+        lo = t_start + s_idx * slot_step
+        hi = t_start + (s_idx + 1) * slot_step
+        if s_idx == target_cells - 1:
+            tail_lo = max(lo, t_end - min(1.8, span * 0.16))
+            pool = [m for m in clean if m.timestamp >= tail_lo and m.frame_idx not in used_fidxs]
+            if not pool:
+                pool = [m for m in clean if m.timestamp >= lo and m.frame_idx not in used_fidxs]
+        else:
+            pool = [m for m in clean if lo <= m.timestamp <= hi and m.frame_idx not in used_fidxs]
+        if not pool:
+            # 最近未选帧兜底
+            mid_t = 0.5 * (lo + hi)
+            rem = [m for m in clean if m.frame_idx not in used_fidxs]
+            if not rem:
+                break
+            chosen = min(rem, key=lambda m: abs(m.timestamp - mid_t))
+        else:
+            # 槽内挑前 3 个高信息量候选中最清晰的一帧
+            pool_sorted = sorted(pool, key=_slot_importance, reverse=True)
+            chosen = pick_sharpest_metric(pool_sorted[:min(3, len(pool_sorted))])
+        grid_metrics.append(chosen)
+        used_fidxs.add(chosen.frame_idx)
+
+    grid_metrics.sort(key=lambda m: m.timestamp)
+    while len(grid_metrics) < rows * cols and rows > 1:
+        rows -= 1
+    actual_n = min(len(grid_metrics), rows * cols)
+    grid_metrics = grid_metrics[:actual_n]
+
+    story_grid = DigestItem(
+        kind="grid",
+        start_time=grid_metrics[0].timestamp,
+        end_time=grid_metrics[-1].timestamp,
+        frame_indices=[m.frame_idx for m in grid_metrics],
+        timestamps=[m.timestamp for m in grid_metrics],
+        grid_rows=rows,
+        grid_cols=cols,
+        roi_boxes=[m.motion_bbox for m in grid_metrics],
+        anchor_hist=grid_metrics[len(grid_metrics) // 2].hist,
+        description=f"全片剧情时序漫画拼图 ({rows}×{cols})",
+        trigger_reason="全片剧情节奏与结尾反转总览",
+        priority_score=10.0,
+        high_detail=True,
+        score_100=90.0,
+    )
+
+    items: List[DigestItem] = [story_grid]
+    extra_kfs = budget - 1
+    if extra_kfs <= 0:
+        return items
+
+    # 2) 补充 1~2 张高清特写单帧：优先看清花字吐槽 / 高能台词 / 提问命中 / 结尾反转 / 最高潮画面
+    scored_pool: List[Tuple[float, FrameMetric, str]] = []
+    # 均匀降采样候选池以保证速度
+    cand_src = clean if len(clean) <= 120 else [clean[int(i)] for i in np.linspace(0, len(clean) - 1, 120, dtype=int)]
+    bm25_top = bm25_hits[0] if bm25_hits else None
+    for m in cand_src:
+        sc = _slot_importance(m)
+        reason_tags: List[str] = []
+        if bm25_top and float(bm25_top.get("start", 1e9)) <= m.timestamp <= float(bm25_top.get("end", -1.0)):
+            sc += 2.2
+            reason_tags.append("提问聚焦画面")
+        if any(abs(vt.timestamp - m.timestamp) <= 1.2 for vt in visual_tags):
+            sc += 0.8
+            reason_tags.append("画面文字特写")
+        if m.timestamp >= t_end - min(2.2, span * 0.18):
+            sc += 0.65
+            reason_tags.append("结尾关键画面")
+        if any(c.is_highlight and c.start - 0.3 <= m.timestamp <= c.end + 0.3 for c in cues):
+            reason_tags.append("高能台词瞬间")
+        if audio_peaks_in(audio, m.timestamp - 0.35, m.timestamp + 0.35, pad=0.0):
+            reason_tags.append("声音高潮")
+        reason = " + ".join(reason_tags[:2]) if reason_tags else "全片高光清晰特写"
+        scored_pool.append((sc, m, reason))
+
+    scored_pool.sort(key=lambda x: x[0], reverse=True)
+    picked_kfs: List[FrameMetric] = []
+    min_sep = max(1.5, span * 0.22)
+    for sc, m, reason in scored_pool:
+        if len(picked_kfs) >= extra_kfs:
+            break
+        if any(abs(m.timestamp - pm.timestamp) < min_sep for pm in picked_kfs):
+            continue
+        if any(hist_distance(m.hist, pm.hist) < 0.16 and local_visual_diff(m, pm) < 0.06 for pm in picked_kfs):
+            continue
+        # 局部 0.3s 窗口挑最锐利帧
+        near = [x for x in clean if abs(x.timestamp - m.timestamp) <= 0.30] or [m]
+        best_m = pick_sharpest_metric(near)
+        picked_kfs.append(best_m)
+        items.append(DigestItem(
+            kind="keyframe",
+            start_time=best_m.timestamp,
+            end_time=best_m.timestamp,
+            frame_indices=[best_m.frame_idx],
+            timestamps=[best_m.timestamp],
+            anchor_hist=best_m.hist,
+            description="高光特写清晰单帧",
+            trigger_reason=reason,
+            priority_score=round(float(sc), 3),
+            high_detail=True,
+            score_100=85.0,
+        ))
+
+    return items
+
+
 def plan_visual_digest(
     metrics: Sequence[FrameMetric],
     video_info: dict,
@@ -313,6 +490,18 @@ def plan_visual_digest(
 ) -> List[DigestItem]:
     if not metrics:
         return []
+    if preset.name == "chat":
+        return plan_chat_digest(
+            metrics=metrics,
+            video_info=video_info,
+            cues=cues,
+            audio=audio,
+            preset=preset,
+            max_images=max_images,
+            grid_spec=grid_spec,
+            visual_tags=visual_tags,
+            bm25_hits=bm25_hits,
+        )
 
     has_query_sig = bool(bm25_hits) or any(c.query_hits for c in cues) or any(vt.query_hits for vt in visual_tags)
     if score_weights is None:

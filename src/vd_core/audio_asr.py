@@ -423,7 +423,7 @@ def resolve_effective_asr_model(asr_model: str, device: str = "auto") -> Tuple[s
 
 
 def _load_faster_whisper_model(model_name: str, dev: str, compute_type: str) -> object:
-    """优先从本地 HF 缓存加载 WhisperModel（免去每次联网校验耗时），未命中再联网下载。"""
+    """优先从本地 HF 缓存加载 WhisperModel（免联网校验），未命中再联网下载并自动支持国内镜像回退。"""
     from faster_whisper import WhisperModel  # type: ignore
     cache_key = (model_name, f"{dev}:{compute_type}")
     cached = _FASTER_WHISPER_CACHE.get(cache_key)
@@ -433,9 +433,152 @@ def _load_faster_whisper_model(model_name: str, dev: str, compute_type: str) -> 
         model = WhisperModel(model_name, device=dev, compute_type=compute_type, local_files_only=True)
     except Exception:
         log_info(f"      [ASR] 本地未缓存 faster-whisper ({model_name})，正在首次下载模型 ...")
-        model = WhisperModel(model_name, device=dev, compute_type=compute_type)
+        try:
+            model = WhisperModel(model_name, device=dev, compute_type=compute_type)
+        except Exception as dl_exc:
+            if not (os.environ.get("HF_ENDPOINT") or "").strip():
+                log_info(f"      [ASR] 直连 HuggingFace 失败 ({dl_exc})，自动切换国内镜像 https://hf-mirror.com 重试 ...")
+                os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+                model = WhisperModel(model_name, device=dev, compute_type=compute_type)
+            else:
+                raise
     _FASTER_WHISPER_CACHE[cache_key] = model
     return model
+
+
+def _normalize_sensevoice_tags(text: str) -> str:
+    """将 SenseVoice 等模型输出的情绪/音频事件标记转为易读中文提示，帮助 AI 群聊助手看懂笑点与氛围。"""
+    if not text:
+        return ""
+    tag_map = {
+        "LAUGHTER": "[笑声]",
+        "APPLAUSE": "[掌声]",
+        "BGM": "[BGM]",
+        "CRY": "[哭声]",
+        "SNEEZE": "[打喷嚏]",
+        "COUGH": "[咳嗽]",
+        "HAPPY": "[开心]",
+        "SAD": "[难过]",
+        "ANGRY": "[生气]",
+        "SURPRISED": "[惊讶]",
+    }
+
+    def _repl(m: re.Match) -> str:
+        key = m.group(1).strip().upper()
+        return tag_map.get(key, "")
+
+    cleaned = re.sub(r"<\|([^|]+)\|>", _repl, text)
+    cleaned = re.sub(r"(\[(?:BGM|开心|难过|生气|惊讶|笑声|掌声|哭声)\])\1+", r"\1", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def try_external_asr_api(
+    wav_path: Path,
+    max_time: float,
+    api_url: str = "",
+    api_key: str = "",
+    api_model: str = "",
+    lang: str = "zh",
+    time_offset: float = 0.0,
+    timeout_sec: float = 45.0,
+) -> Tuple[List[SubtitleCue], str]:
+    """
+    可选外部极速 ASR API（纯标准库 urllib multipart 上传，零第三方依赖）：
+    兼容 OpenAI `/v1/audio/transcriptions` 协议（如硅基流动免费 SenseVoiceSmall、Groq Whisper Turbo、OpenAI Whisper）。
+    让无显卡的 2 核小水管 Bot 服务器也能 1~2 秒拿精准中文台词（SenseVoice 还自带 [笑声]/[掌声]/[惊讶] 氛围标签）。
+    """
+    url = (api_url or os.environ.get("VD_ASR_API_URL") or "").strip()
+    key = (api_key or os.environ.get("VD_ASR_API_KEY") or "").strip()
+    model = (api_model or os.environ.get("VD_ASR_API_MODEL") or "FunAudioLLM/SenseVoiceSmall").strip()
+    if not url:
+        return [], ""
+    if not wav_path.exists() or wav_path.stat().st_size < 128:
+        return [], ""
+
+    # 若只传了 base_url（如 https://api.siliconflow.cn/v1），自动补全端点
+    if not re.search(r"/audio/transcriptions/?$", url, flags=re.I):
+        url = url.rstrip("/") + "/audio/transcriptions"
+
+    wav_bytes = wav_path.read_bytes()
+    boundary = f"----VideoAIDigest{uuid.uuid4().hex}"
+    fields: List[Tuple[str, str]] = [("model", model)]
+    if lang and lang != "auto":
+        fields.append(("language", lang))
+    # SenseVoice 部分平台不认 verbose_json，Whisper 类端点优先请求 verbose_json 拿精确分段
+    if "sensevoice" not in model.lower():
+        fields.append(("response_format", "verbose_json"))
+
+    body_parts: List[bytes] = []
+    for k, v in fields:
+        body_parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode("utf-8")
+        )
+    body_parts.append(
+        (
+            f"--{boundary}\r\n"
+            f"Content-Disposition: form-data; name=\"file\"; filename=\"{wav_path.name}\"\r\n"
+            f"Content-Type: audio/wav\r\n\r\n"
+        ).encode("utf-8")
+    )
+    body_parts.append(wav_bytes)
+    body_parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    payload = b"".join(body_parts)
+
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "User-Agent": "Video-AI-Digest/5.1",
+    }
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    log_info(f"      [ASR-API] 调用外部极速语音接口 ({model}) 转写音轨 ...")
+    try:
+        with urllib.request.urlopen(req, timeout=max(10.0, float(timeout_sec))) as resp:
+            raw_resp = resp.read().decode("utf-8", errors="ignore")
+    except Exception as exc:
+        log_info(f"      [ASR-API] 外部接口调用失败，将自动回退本地路径: {exc}")
+        return [], ""
+
+    try:
+        data = json.loads(raw_resp)
+    except Exception:
+        txt = _normalize_sensevoice_tags(raw_resp)
+        if not txt:
+            return [], ""
+        return [SubtitleCue(start=time_offset, end=max(time_offset + 0.5, max_time), text=txt)], f"外部极速ASR ({model})"
+
+    cues: List[SubtitleCue] = []
+    segs = data.get("segments") if isinstance(data, dict) else None
+    if isinstance(segs, list) and segs:
+        for s in segs:
+            txt = _normalize_sensevoice_tags(str(s.get("text") or ""))
+            if not txt:
+                continue
+            st = time_offset + float(s.get("start", 0.0) or 0.0)
+            et = time_offset + float(s.get("end", st - time_offset + 0.5) or (st - time_offset + 0.5))
+            if max_time > time_offset:
+                if st >= max_time:
+                    continue
+                et = min(et, max_time)
+            cues.append(SubtitleCue(start=st, end=max(st + 0.05, et), text=txt))
+    else:
+        full_txt = _normalize_sensevoice_tags(str(data.get("text") or "")) if isinstance(data, dict) else ""
+        if full_txt:
+            parts = [p.strip() for p in re.split(r"(?<=[。！？!?；;])", full_txt) if p.strip()]
+            if not parts:
+                parts = [full_txt]
+            tot_len = max(1, sum(len(p) for p in parts))
+            span = max(0.5, (max_time - time_offset) if max_time > time_offset else 10.0)
+            cur_t = time_offset
+            for p in parts:
+                nxt_t = min(time_offset + span, cur_t + span * (len(p) / tot_len))
+                cues.append(SubtitleCue(start=cur_t, end=max(cur_t + 0.1, nxt_t), text=p))
+                cur_t = nxt_t
+
+    if cues:
+        return merge_duplicate_cues(cues), f"外部极速ASR ({model})"
+    return [], ""
 
 
 def _check_speech_presence_wav(
@@ -722,6 +865,7 @@ def try_local_asr(
                         segments, _ = model.transcribe(src_audio, **transcribe_kwargs)  # type: ignore[attr-defined]
 
                     cues: List[SubtitleCue] = []
+                    next_prog_pct = 20
                     for s in segments:
                         cues.extend(
                             _split_long_asr_segment(
@@ -731,6 +875,15 @@ def try_local_asr(
                                 low_conf_thresh=low_conf_thresh,
                             )
                         )
+                        if dev == "cpu" and audio_dur >= 20.0:
+                            cur_pos = float(getattr(s, "end", 0.0) or 0.0)
+                            pct = int(min(100.0, (cur_pos / max(1.0, audio_dur)) * 100.0))
+                            if pct >= next_prog_pct:
+                                log_info(
+                                    f"      [ASR] CPU 转写进度 {pct}% "
+                                    f"({format_timestamp(cur_pos, False)}/{format_timestamp(audio_dur, False)}) ..."
+                                )
+                                next_prog_pct = ((pct // 20) + 1) * 20
                     if cues:
                         return merge_duplicate_cues(cues), f"本地语音转写 (faster-whisper/{cur_model}, {tag})"
                     return [], ""

@@ -25,6 +25,8 @@ ROOT_DIR = Path(__file__).resolve().parent
 CORE_DIR = ROOT_DIR / "src" / "vd_core"
 OUT_FILE = ROOT_DIR / "video_digest.py"
 DEFAULT_SKILL_FILE = Path.home() / ".gemini" / "config" / "skills" / "video-ai-digest" / "scripts" / "video_digest.py"
+REPO_SKILL_MD = ROOT_DIR / "skills" / "video-ai-digest" / "SKILL.md"
+DEFAULT_SKILL_MD = Path.home() / ".gemini" / "config" / "skills" / "video-ai-digest" / "SKILL.md"
 
 # 确定性拼接顺序（保证所有顶层常量、数据类、工具函数在被调用前清晰定义）
 MODULE_ORDER: Tuple[str, ...] = (
@@ -35,31 +37,32 @@ MODULE_ORDER: Tuple[str, ...] = (
     "subtitles_ocr.py",
     "planner_render.py",
     "report_cli.py",
+    "sdk.py",
 )
 
 HEADER_MARKER_START = "# <VD_DEV_HEADER_START>"
 HEADER_MARKER_END = "# <VD_DEV_HEADER_END>"
 
-BUNDLE_HEADER = '''#!/usr/bin/env python3
+BUNDLE_HEADER = r'''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Video-AI-Digest v5.0 (SlowFast 分层多模态视频取证与检索引擎 — 单文件分发版)
-==========================================================================
+Video-AI-Digest v5.1 (专为 AI 群聊助手 / AI 养成与多模态 Agent 打造的超省钱极速看视频引擎)
+=========================================================================================
 由 `build_single_file.py` 从 `src/vd_core/` 自动拼装生成。
 请优先编辑 `src/vd_core/*.py` 后运行 `python build_single_file.py --sync-skill`。
 
 核心能力：
-  - PyAV 真实 PTS 高速流式解码（NONREF / NONKEY I 帧扫描 + VFR 防漂移）
-  - 零落盘内存 RapidOCR + Silero VAD 门控 GPU 批处理 ASR (BatchedInferencePipeline)
-  - 非底部画面花字轨 (`visual_tags`) + 声画交叉纠偏 + 零依赖拼音声韵骨架 BM25 检索
-  - 可解释 0~100 重点打分器 (`--weights`) + MMR 去重选帧 + 构图/曝光/色彩综合挑帧
-  - Tile-Aware 768/1536px 黄金瓦片画布 + `--token-budget` + `--zoom-crop` 局部放大镜
-  - `index -> --range -> --zoom` 三层按需下钻闭环与 5 口径 Token 节省估算
+  - `--preset chat` 群聊/养成极速低费模式：1~3 张高密度漫画分镜图 + 零人设污染纯净剧本
+  - 一行 Python SDK (`digest_for_chat` / `build_openai_vision_content`) + 轻量薄壳 MCP Server
+  - 可选外部极速 ASR API（兼容硅基流动免费 SenseVoice / Groq，无显卡小服务器 1~2 秒出字）
+  - PyAV 真实 PTS 高速流式解码 + 零落盘内存 OCR + GPU 批处理本地离线 ASR + 国内镜像自动回退
+  - 非底部画面花字轨去噪 + 声画交叉纠偏 + 区间合并双轨声韵 BM25 + 长视频 `index -> --range -> --zoom`
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import bisect
 from collections import Counter, deque
 import dataclasses
@@ -77,13 +80,37 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import uuid
 import wave
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-import cv2
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+_MISSING_CORE_PKGS: List[str] = []
+try:
+    import cv2
+except ImportError:
+    _MISSING_CORE_PKGS.append("opencv-python")
+try:
+    import numpy as np
+except ImportError:
+    _MISSING_CORE_PKGS.append("numpy")
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    _MISSING_CORE_PKGS.append("Pillow")
+
+if _MISSING_CORE_PKGS:
+    print(
+        "[Video-AI-Digest] 缺少基础依赖: " + ", ".join(_MISSING_CORE_PKGS) + "\n"
+        "请先运行一键安装命令：\n"
+        "  pip install -r requirements.txt\n"
+        "或最小安装：\n"
+        "  pip install " + " ".join(_MISSING_CORE_PKGS),
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 '''
 
 _DEV_HEADER_RE = re.compile(
@@ -120,7 +147,7 @@ def assemble_bundle(core_dir: Path = CORE_DIR) -> str:
         )
         parts.append(banner + body)
 
-    bundle = "\n".join(parts).rstrip("\n") + "\n"
+    bundle = "\n".join(parts).rstrip("\n") + '\n\n\nif __name__ == "__main__":\n    main()\n'
     return bundle
 
 
@@ -176,6 +203,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.skill_path.parent.mkdir(parents=True, exist_ok=True)
         args.skill_path.write_bytes(bundle_bytes)
         print(f"[SYNC]  已同步 {args.skill_path} (sha256={digest[:12]})")
+        if REPO_SKILL_MD.is_file():
+            skill_md_dst = args.skill_path.parent.parent / "SKILL.md"
+            skill_md_bytes = REPO_SKILL_MD.read_bytes().replace(b"\r\n", b"\n")
+            skill_md_dst.write_bytes(skill_md_bytes)
+            print(f"[SYNC]  已同步 {skill_md_dst}")
 
     return 0
 

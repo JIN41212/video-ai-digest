@@ -1,103 +1,157 @@
-# Video-AI-Digest v5.0：纯本地确定性视频取证与分层检索引擎
+# Video-AI-Digest (v5.1)
 
-无需上传完整原视频，用纯本地预处理将任意长度视频浓缩为 **Tile-Aware 瓦片对齐的高清重点单帧（`keyframe`）+ 时序动作拼图（`grid`）+ 无顶栏分镜/章节总览接触表 + 非底部画面花字轨（`visual_tags`）+ 音频能量/静音停顿 + 声画交叉纠偏协同字幕**，适配任意支持识图的多模态大模型（Gemini / GPT / Claude / Qwen-VL / DeepSeek+VLM 等），支持 **`index → --range → --zoom` 三层按需下钻闭环**。
+**专为 AI 群聊助手、AI 养成（赛博搭子）与多模态 Agent 打造的超省钱极速看视频插件。**
 
-> **快速安装（Python 3.10+）**：
-> ```bash
-> pip install opencv-python numpy pillow
-> # 推荐：解锁 PyAV 真实 PTS 高速解码与本地 GPU 批处理 ASR
-> pip install faster-whisper
-> # 推荐：解锁零落盘内存 OCR、非底部花字轨与声画交叉纠偏
-> pip install rapidocr_onnxruntime
-> # 如需 --comparison-chart 或 --debug-plot 绘图：
-> pip install matplotlib
-> ```
-> 可选封装为 Antigravity 全局本地 Skill（`~/.gemini/config/skills/video-ai-digest/`）。
+把群友发的搞笑反转短视频、游戏操作、探店 Vlog 或抖音/B站/小红书分享口令，几秒内压成 **1~3 张高密度时序漫画拼图 + 零人设污染的干净台词/花字剧本**——哪怕接的是**不支持传 `.mp4`、限制单次图数**的便宜看图模型或中转站，也能让你的 AI 真正看懂梗、看懂反转、花极少的钱自然接话。
 
 ---
 
-## 一、v5.0 架构与核心升级
+## 为什么做这个插件？
 
-- **模块化源码 + 单文件分发双形态**：核心代码按职责拆分为 `src/vd_core/` 下 7 个子模块（`config` / `env_utils` / `audio_asr` / `video_scan` / `subtitles_ocr` / `planner_render` / `report_cli`），通过 `python build_single_file.py --sync-skill` 一键拼装为零门槛单文件 `video_digest.py` 并同步至本地 Skill 目录。
-- **PyAV 真实 `PTS` 高速流式解码器（`--decoder auto|pyav|opencv`）**：常规扫描启用 `skip_frame="NONREF"` 跳过非参考 B 帧，超长视频 `index` 模式自动启用 `skip_frame="NONKEY"` 仅解 I 帧 + libswscale C 层直出降采样（大 GOP 自动回退 `NONREF`），22 分钟 382 MB 实拍视频视觉扫描提速 **6×+**，同时以真实 `frame.pts * time_base` 根治手机/录屏 VFR 音画漂移。
-- **CV 防盲区增强 & 综合画质挑帧**：
-  - 统一流式/非流式后处理逻辑；新增 **帧间阶跃驻留差分 (`dwell_change`)**，解决三帧差分 `minimum` 对 UI 弹窗/新道具出现后停留失明的盲区；`slides` 模式下关闭防抖对齐防上下滚动被抵消。
-  - 新增 **局部相对 + 全局防坍塌双阈值模糊检测**，解决运动相机持续甩头 `>=1.5s` 时 `loc_p75` 坍塌导致糊帧逃逸。
-  - 升级代表帧挑帧器：结合池内相对锐度 + **曝光均衡 + 三分法构图聚焦 + 色彩丰富度**（`0~100` 画质分），锐度接近时优先选曝光正常、构图端正的实拍帧。
-- **非底部画面花字轨 (`visual_tags`) + 声画交叉纠偏 + 双轨声韵 BM25**：
-  - 扫描期平滑动态驻留 4~18 帧 `640px` 稀疏锚点（零额外 Seek / 零写盘），抽出**非底部花字**（菜名、价格牌、标题）并自动抑制静态角落台标，提炼专属视觉热词表。
-  - GPU 端自动启用 `faster-whisper` **`BatchedInferencePipeline(batch_size=12)`**，注入视觉 `hotwords` + `initial_prompt`，关闭 `condition_on_previous_text` 防滚雪球，采集词级低置信度词；`--asr-model auto` 在 GPU `>=6GB` 时优先复用已缓存 `large-v3-turbo`（未缓存时平滑复用已缓存 `small` 避免离线阻塞）。
-  - 对低置信度词做 `<=12` 帧高清局部微回查，联合零依赖 **GB2312 397 音节拼音 + 模糊声韵骨架**（合并平翘舌/前后鼻音/`n/l`/`f/h`）做宁缺毋滥的同音/近音纠偏（如 `刺身→赤身`、`大脸→大连`、`蒸饱→真鲍`），保留完整 `raw_text` 与 `asr_corrections` 审计日志。
-  - `--query` 升级为 **15 秒滑窗双轨（字幕 + 花字）声韵 BM25 检索**，支持搜“刺身”近音命中“赤身”，也能直接搜中“只拍不说”的价格牌/菜名花字。
-- **可解释 `0~100` 重点打分器（`--weights`）+ MMR 去重选帧（`--mmr-lambda`）**：
-  - 每张主图均输出透明 `0~100` 评分卡与 6 维拆解（视觉换景 / 动作幅度 / 音频爆发 / 字幕信息 / 画面花字 / 提问相关），支持 8 套场景权重预设（`balanced`/`short`/`vlog`/`long`/`slides`/`food`/`action`/`talk`）或自定义 `motion=0.4,tags=0.3`。
-  - 候选帧超预算时启用 **MMR（最大边际相关性）× 时间覆盖度** 联合选帧，压制视觉重复的同场景/同菜品镜头，优先保留真正的新画面。
-- **Tile-Aware 黄金瓦片画布 + 5 口径 Token 节省估算**：
-  - 严格 `math.floor` 锁入 `768 / 1536px` 边界，无独立装饰顶栏与空尾行；支持 `--token-budget`、`--zoom-crop x1,y1,x2,y2`、`index` 字幕 `>120` 条自动折叠、`--comparison-chart` 5 口径对比图（Gemini 单图 / Gemini 768 瓦片 / OpenAI High-512 / Claude Vision / Qwen 28×28）。
+养过 QQ/微信群聊 Bot（AstrBot / NoneBot / Koishi / NapCat / LangBot）或 AI 伴侣（OpenClaw / Cherry Studio / Antigravity / SillyTavern）的人，一定踩过这 3 个坑：
+1. **模型不收视频或太贵**：很多 API 中转站根本不能直传 `.mp4`，直传也按秒烧钱或动辄 `413` 超大小限制。
+2. **瞎抽帧会让 AI 变成尬聊瞎子**：每秒抽 1 帧把钱包打爆；只抽 2 张又漏掉结局反转、听不到台词，AI 看完一知半解硬夸。
+3. **重型报告提示词毁人设**：传统视频总结工具塞一堆“一、核心概述；二、时间轴分析”，把好好的猫娘/损友 Bot 直接带偏成正经新闻播音员。
+
+**Video-AI-Digest v5.1 的解法：**
+- **群聊/养成极速模式 (`--preset chat`)**：硬控 **1~3 张图**（1 张全片剧情时序漫画拼图必保开头与最后 1.5s 反转 + 1~2 张高光特写帧），单次看片成本压到几分钱，兼容所有限图数中转站。
+- **零人设污染输出**：默认彻底砍掉给 AI 的“省流统计喜报”“评分小作文”和“固定阅读理解题”，只喂干净的画面、台词与去噪后的画面吐槽花字，**100% 保留你的 Bot 人设**。
+- **无显卡 2 核小服务器也能 1~2 秒听懂中文**：既支持本地离线 GPU/CPU `faster-whisper`（自动支持 `hf-mirror` 国内镜像 + CPU 实时进度），也原生内置**零依赖外部极速 ASR 接口**（兼容硅基流动免费 `FunAudioLLM/SenseVoiceSmall`、Groq Whisper 等，还能带出 `[笑声][掌声][惊讶]` 情绪标签！）。
+- **三种零门槛接入形态**：**3 行 Python SDK**（直接生成 OpenAI Vision `content`）、**标准薄壳 MCP Server**、**极简 CLI & Agent Skill**；同时保留长视频（20 分钟~3 小时）的 `index → --range → --zoom` 分层下钻与原画局部放大镜。
 
 ---
 
-## 二、场景预设（`--preset`）与输出模式（`--mode`）
+## 3 分钟快速上手
 
-| 预设 | 适用场景 | 核心策略 |
-| :--- | :--- | :--- |
-| `auto`（默认） | 自动识别 | 按有效处理时长（含 `--range` 区间）动态选择预设与平滑采样率 |
-| `short` | 抖音 / 小红书 / 微信 / B站短视频 | 基准 `12 FPS`、竖屏 `2×4`/`2×3`、自动裁片尾、自适应扩容预算（`6→10` 张）+ MMR 选帧 |
-| `vlog` | 手机随手拍 / 美食探店 / 生活记录 | 基准 `8 FPS`、混合防抖 + 软转场检测 + 声画联动 |
-| `long` | 测评 / 教程 / 会议长视频 | 对数平滑低采样 + `PyAV` 流式低内存、强去重 |
-| `slides` | PPT / 网课 / 会议录屏 | 关闭动作拼图与防抖对齐，按直方图 + 驻留差分/局部像素差抓同模板文字翻页 |
+### 1. 一键安装
 
-| 输出模式 | 说明 |
-| :--- | :--- |
-| `auto`（默认） | 结合有效时长与信息密度平滑决策；长且信息密集自动先出 `index`，局部 `--range` 与 `slides` 默认走 `digest` |
-| `digest` | 精读浓缩模式（`keyframe` + `grid` + 分镜总览接触表 + 透明 `0~100` 评分卡） |
-| `index` | 长视频章节总览模式（`chapters.json` + `overview.md` + `4×4` 章节接触表 + 花字轨 + 下钻命令） |
+```bash
+git clone https://github.com/JIN41212/video-ai-digest.git
+cd video-ai-digest
 
----
+# 基础安装（群聊看图 + PyAV 极速解码 + 画面花字/硬字幕 OCR）
+pip install -r requirements.txt
 
-## 三、常用命令
+# 如需本地离线语音转写 / 抖音B站链接下载 / MCP Server，装完整版：
+pip install -r requirements-full.txt
+```
 
-```powershell
-# 1. 环境与 GPU 加速自检（含 CUDA 显存探测）
+自检当前环境、GPU 与可选组件状态：
+```bash
 python video_digest.py --check-env
-
-# 2. 自适应处理任意视频（短视频出 digest，长视频自动出 index 章节总览）
-python video_digest.py "你的视频.mp4" --preset auto --json
-
-# 3. 美食探店 / 运动 / 口播场景权重 + MMR 多样性调节
-python video_digest.py "探店.mp4" --weights food --mmr-lambda 0.60
-python video_digest.py "测评.mp4" --weights "motion=0.35,subtitle=0.35,tags=0.30"
-
-# 4. 长视频章节索引 + 复用字幕秒级下钻 + 光学裁剪放大 + 5 口径对比图
-python video_digest.py "长视频.mp4" --mode index --comparison-chart -o output\long_idx
-python video_digest.py "长视频.mp4" --range 12:30 15:00 --mode digest --reuse-subtitles output\long_idx -o output\long_ch5
-python video_digest.py "长视频.mp4" --zoom 13:12.5 13:16.0 --zoom-frames 4 --zoom-crop 0.05,0.68,0.95,0.99 -o output\long_ch5
-
-# 5. 双轨声韵 BM25 定向检索（支持同音/近音命中与纯画面花字命中）
-python video_digest.py "开海vlog.mp4" --mode index --query "刺身和海鲜大包子"
-
-# 6. 指定 ASR 模型（默认 auto；有 >=6GB GPU 可首次下载 large-v3-turbo）
-python video_digest.py "口播.mp4" --asr prefer --asr-model large-v3-turbo --device auto
-
-# 7. Token 预算上限 / 诊断曲线 / 关闭花字轨或纠偏 / 切换解码器
-python video_digest.py "短视频.mp4" --token-budget 2064 --debug-plot
-python video_digest.py "视频.mp4" --no-visual-tags --no-cross-correct --decoder opencv
-
-# 8. 开发者：修改 src/vd_core/*.py 后重新构建单文件并校验同步 + 跑 52 项测试
-python build_single_file.py --sync-skill
-python build_single_file.py --check
-python -m unittest test_video_digest.py -v
 ```
 
 ---
 
-## 四、可选进阶依赖
+## 3 种接入方式（挑你最顺手的）
 
-| 组件 | 安装命令 | 效果 |
-| :--- | :--- | :--- |
-| `rapidocr_onnxruntime` | `pip install rapidocr_onnxruntime` | 零落盘硬字幕 OCR + 非底部花字轨 + 低置信度词微回查 |
-| `faster-whisper`（含 `av`） | `pip install faster-whisper` | `PyAV` 真实 PTS 高速解码 + Silero VAD + GPU 批处理 ASR |
-| `nvidia-cublas-cu12` / `cudnn` | `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12` | 解锁 NVIDIA GPU CUDA `float16` 批处理转写 |
-| `pypinyin` | `pip install pypinyin` | 可选扩展拼音库（未装时自动使用内置零依赖 GB2312 397 音节表） |
-| `ffmpeg` | `winget install Gyan.FFmpeg` | 内封软字幕流抽取 + 高速区间音轨解码 |
-| `yt-dlp` | `pip install yt-dlp` | 直接输入网页链接并优先复用官方字幕 |
+### 方式 A：3 行 Python 接进你的群聊机器人（AstrBot / NoneBot / Koishi / NapCat）
+
+```python
+from video_digest import digest_for_chat, build_openai_vision_content
+
+# 1. 支持直接传本地 .mp4，或直接把群友发的抖音/B站/小红书分享口令扔进来！
+digest = digest_for_chat("group_funny.mp4", max_images=2)
+
+# 2. 一键转成标准 OpenAI Vision `content` 数组（兼容中转站 / Qwen-VL / GPT-4o-mini / Claude / Gemini）
+content = build_openai_vision_content(digest, user_prompt="哈哈快看这个，评价一下")
+# 直接放进 client.chat.completions.create(messages=[{"role": "system", "content": 你的猫娘或损友人设}, {"role": "user", "content": content}])
+```
+
+> 完整可直接运行的群聊机器人示例见 [`examples/onebot_napcat_bot.py`](examples/onebot_napcat_bot.py)。
+
+### 方式 B：标准 MCP Server（一键接入 Cherry Studio / OpenClaw / Claude Desktop / Cursor / Antigravity）
+
+```bash
+pip install mcp
+```
+
+在客户端 MCP 配置中加入：
+```json
+{
+  "mcpServers": {
+    "video-ai-digest": {
+      "command": "python",
+      "args": ["/你的路径/video-ai-digest/mcp_server.py"]
+    }
+  }
+}
+```
+提供 4 个干净工具：
+- `watch_video`：群聊极速看片（1~2 张图 + 干净剧本）或长视频章节总览，支持直接丢分享口令；
+- `search_video`：零视觉 Token、毫秒级搜已看视频的台词与画面花字（支持同音近音）；
+- `inspect_range`：复用已有字幕，秒级下钻指定时间段看高清细节；
+- `zoom_frames`：局部原画光学放大镜（支持 `crop_box` 看清角落小字/价格牌/报错码）。
+
+### 方式 C：命令行极速使用（5 把快刀）
+
+```bash
+# 1. 群聊/养成极速模式（最多 2 张图，零人设污染）
+python video_digest.py demo_short_vertical.mp4 --preset chat --max-images 2
+
+# 2. 直接丢抖音/B站/小红书分享口令（防风控可加 --cookies-from-browser edge）
+python video_digest.py "4.89 复制打开抖音，看看【xxx】 https://v.douyin.com/xxxxx/" --preset chat
+
+# 3. 带问题看长视频（自动输出章节总览 + Top-1 命中段自动聚焦拼图）
+python video_digest.py long_vlog.mp4 --query "海鲜包子多少钱"
+
+# 4. 长视频局部下钻精读（复用字幕跳过重跑语音）
+python video_digest.py long_vlog.mp4 --range 03:45 06:15 --mode digest --reuse-subtitles output/long_vlog
+
+# 5. 1~5 秒局部光学放大镜（可裁剪画面指定区域看清小字）
+python video_digest.py demo_vlog.mp4 --zoom 00:08 00:11 --zoom-crop 0.1,0.75,0.9,0.99
+```
+
+每次运行除了生成极简 AI 剧本 `prompt_for_ai.md` 外，还会自动生成带内嵌截图的人类可读图文笔记 **`notes.md`**（用 VS Code / Obsidian 点开就能直接看图读文字）。
+
+---
+
+## 无显卡小服务器必看：1 秒免费语音转写配置
+
+如果你的机器人跑在 **2 核 4G 无显卡 Linux VPS** 或轻薄本上，不用下载 1.5GB 本地模型——只需配置 3 个环境变量，即可接入任意 OpenAI 兼容语音转写接口（推荐硅基流动免费 `FunAudioLLM/SenseVoiceSmall`，**1~2 秒出精准中文 + `[笑声][掌声][惊讶]` 氛围标签**）：
+
+```bash
+# Linux / macOS
+export VD_ASR_API_URL="https://api.siliconflow.cn/v1/audio/transcriptions"
+export VD_ASR_API_KEY="sk-你的APIKey"
+export VD_ASR_API_MODEL="FunAudioLLM/SenseVoiceSmall"
+```
+
+```powershell
+# Windows PowerShell
+$env:VD_ASR_API_URL = "https://api.siliconflow.cn/v1/audio/transcriptions"
+$env:VD_ASR_API_KEY = "sk-你的APIKey"
+$env:VD_ASR_API_MODEL = "FunAudioLLM/SenseVoiceSmall"
+```
+
+> 如果你有 NVIDIA 显卡（或想 100% 纯本地离线运行），不设环境变量即自动走本地 `faster-whisper`（RTX 显卡自动启 GPU 批处理，国内网络自动支持 `hf-mirror` 镜像回退，纯 CPU 也有实时百分比进度提示）。
+
+---
+
+<details>
+<summary><b>展开查看：架构目录、开发者工作流与底层核心特性</b></summary>
+
+### 仓库结构
+- `src/vd_core/`：模块化核心源码（`config.py` / `env_utils.py` / `audio_asr.py` / `video_scan.py` / `subtitles_ocr.py` / `planner_render.py` / `report_cli.py` / `sdk.py`）
+- `build_single_file.py`：确定性拼装单文件 `video_digest.py` 并校验同步
+- `video_digest.py`：零依赖模块拼装后的单文件入口（便于直接拷贝集成）
+- `mcp_server.py`：无状态薄壳 MCP Server
+- `skills/video-ai-digest/SKILL.md`：可直接安装到 Antigravity / Claude Code 等 Agent 的 Skill 说明
+- `examples/onebot_napcat_bot.py`：群聊机器人 30 行接入示范
+
+### 底层核心特性
+- **Tile-Aware 黄金瓦片对齐（`768 / 1536 px`）**：严格向下取整不越瓦片悬崖线，兼容 Gemini / OpenAI / Claude / Qwen-VL 计费规则。
+- **PyAV 真实 PTS 高速解码**：支持 VFR 防音画漂移、长片 `NONKEY` I 帧扫描（22 分钟长片复用字幕仅 ~6 秒，含 GPU 批处理 `large-v3-turbo` 约 ~36 秒）。
+- **声画协同与双轨声韵检索**：非底部画面花字去噪（过滤手机顶栏时钟/抖音号/静态水印）+ 低置信度微回查声画纠偏 + 区间合并双轨声韵 BM25。
+- **调试与基准参数**：如需在报告里查看 5 口径 Token 估算或 0~100 评分拆解，可传 `--debug-stats`、`--comparison-chart` 或 `--json-full`（默认全部移出 AI 上下文以防噪音）。
+
+### 开发者本地修改流程
+```bash
+# 修改 src/vd_core/*.py 后重新生成单文件并同步本地 Skill
+python build_single_file.py --sync-skill
+
+# 运行完整自动化测试
+python -m unittest test_video_digest.py
+```
+
+</details>

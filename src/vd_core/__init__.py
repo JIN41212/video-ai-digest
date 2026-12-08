@@ -8,7 +8,8 @@ Video-AI-Digest 核心源码包 (`src/vd_core`)。
 - `video_scan.py`     : PyAV 真实 PTS 高速流式解码器、防盲区 CV 指标、帧质量评估
 - `subtitles_ocr.py`  : 零落盘内存 OCR、非底部花字轨、声画交叉纠偏、双轨声韵 BM25 检索
 - `planner_render.py` : 可解释重点打分器、MMR 去重选帧、Tile-Aware 渲染、章节与 Zoom 导出
-- `report_cli.py`     : 5 口径 Token 统计/对比图、Markdown/SRT 导出、`process_video` 与 CLI 入口
+- `report_cli.py`     : 纯净 AI 剧本 / 人类 notes.md / 紧凑 JSON / `process_video` 与 CLI 入口
+- `sdk.py`            : 面向 AI 群聊助手 / AI 养成 / MCP 的极简 Python SDK
 
 修改本目录任意文件后，请运行根目录下的：
     python build_single_file.py --sync-skill
@@ -23,4 +24,5 @@ MODULE_ORDER = (
     "subtitles_ocr.py",
     "planner_render.py",
     "report_cli.py",
+    "sdk.py",
 )

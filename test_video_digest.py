@@ -806,7 +806,7 @@ class TestVideoDigestE2E(unittest.TestCase):
         _write_video(vp, [s1] * 40 + [s2] * 40, fps=fps)  # 8s, 80 frames
         out_dir = self.tmp_root / "out_tok"
         res = vd.process_video(
-            vp, out_dir, subtitle_mode="none", enable_audio=False, comparison_chart=True,
+            vp, out_dir, subtitle_mode="none", enable_audio=False, comparison_chart=True, debug_stats=True,
         )
         ts = res["token_savings"]
         self.assertIn("gemini_1fps_flat", ts["token_models"])
@@ -1149,8 +1149,17 @@ class TestVideoDigestE2E(unittest.TestCase):
         self.assertEqual(r_auto["mmr_lambda"], 0.65)
         self.assertTrue(r_auto["items_scores"])
         self.assertGreater(r_auto["items_scores"][0]["score_100"], 0.0)
-        md_txt = Path(r_auto["prompt_markdown"]).read_text(encoding="utf-8")
-        self.assertIn("分值 `", md_txt)
+        # v5.1 默认纯净模式不向 AI 灌评分小作文与 Token 喜报，开启 debug_stats=True 才展示
+        md_clean = Path(r_auto["prompt_markdown"]).read_text(encoding="utf-8")
+        self.assertNotIn("分值 `", md_clean)
+        self.assertNotIn("上下文 Token 估算", md_clean)
+        self.assertTrue(Path(r_auto["notes_markdown"]).is_file())
+
+        r_dbg = vd.process_video(
+            vp, self.tmp_root / "out_v50_dbg", preset_name="short", subtitle_mode="none",
+            enable_audio=False, keep_outro=True, weights_spec="food", debug_stats=True,
+        )
+        self.assertIn("分值 `", Path(r_dbg["prompt_markdown"]).read_text(encoding="utf-8"))
 
         r_cv = vd.process_video(
             vp, self.tmp_root / "out_v50_cv", preset_name="short", subtitle_mode="none",
@@ -1186,6 +1195,143 @@ class TestVideoDigestE2E(unittest.TestCase):
         self.assertEqual(texts, ["海鲜大包子20元"])
         self.assertEqual(tags[0].region, "middle")
         self.assertTrue(any("20元" in w or "海鲜大包子" in w for w in hws), f"热词提取异常: {hws}")
+
+    def test_v51_chat_preset_hard_image_cap_and_zero_persona_pollution(self):
+        w, h, fps = 480, 270, 12
+        scenes = [_make_textured_scene(w, h, bg_rgb=(40 + i * 35, 190 - i * 25, 70 + i * 30), seed=950 + i) for i in range(6)]
+        vp = self.tmp_root / "chat_demo.mp4"
+        _write_video(vp, [s for s in scenes for _ in range(18)], fps=fps)  # 9s, 6 scenes
+
+        res = vd.process_video(
+            vp, self.tmp_root / "out_chat", preset_name="chat", max_images=2,
+            subtitle_mode="none", enable_audio=False, keep_outro=True,
+        )
+        self.assertEqual(res["preset"], "chat")
+        self.assertLessEqual(res["images_count"], 2)
+        self.assertEqual(res["contact_sheets"], [])
+        md_txt = Path(res["prompt_markdown"]).read_text(encoding="utf-8")
+        self.assertIn("[视频内容参考]", md_txt)
+        self.assertNotIn("提问区", md_txt)
+        self.assertNotIn("上下文 Token 估算", md_txt)
+        self.assertNotIn("分值 `", md_txt)
+        notes_txt = Path(res["notes_markdown"]).read_text(encoding="utf-8")
+        self.assertIn("](images/", notes_txt)
+
+    def test_v51_sdk_digest_for_chat_openai_content_and_cache_search(self):
+        w, h, fps = 480, 270, 10
+        s1 = _make_textured_scene(w, h, bg_rgb=(200, 90, 90), seed=961)
+        s2 = _make_textured_scene(w, h, bg_rgb=(90, 160, 220), seed=962)
+        vp = self.tmp_root / "sdk_demo.mp4"
+        _write_video(vp, [s1] * 35 + [s2] * 35, fps=fps)
+        # 放一条同目录旁挂字幕供 cache search 验证
+        (self.tmp_root / "sdk_demo.srt").write_text(
+            "1\n00:00:00,500 --> 00:00:03,000\n今天带大家看大连海鲜大包子二十块钱一个\n\n"
+            "2\n00:00:03,500 --> 00:00:06,500\n最后老板送了一盘免费的小菜\n",
+            encoding="utf-8",
+        )
+        out_dir = self.tmp_root / "out_sdk"
+        res = vd.digest_for_chat(vp, max_images=2, output_dir=out_dir)
+        self.assertEqual(res["status"], "ok")
+        self.assertLessEqual(res["images_count"], 2)
+        self.assertIn("海鲜大包子", res["text_context"])
+
+        oai_content = vd.build_openai_vision_content(res, user_prompt="哈哈快看这个")
+        self.assertEqual(oai_content[0]["type"], "text")
+        self.assertIn("哈哈快看这个", oai_content[0]["text"])
+        img_parts = [c for c in oai_content if c["type"] == "image_url"]
+        self.assertEqual(len(img_parts), res["images_count"])
+        self.assertTrue(img_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+        sr = vd.search_video_cache(out_dir, "海鲜大包子")
+        self.assertEqual(sr["status"], "ok")
+        self.assertGreaterEqual(sr["hits_count"], 1)
+
+    def test_v51_extract_url_from_share_text_and_noise_filters(self):
+        dy = "4.89 复制打开抖音，看看【爆笑猫咪反转】 https://v.douyin.com/iYAbCdEf/ 复制此链接"
+        self.assertEqual(vd.extract_url_from_text(dy), "https://v.douyin.com/iYAbCdEf/")
+        bili = "【神操作】https://b23.tv/abc1234。"
+        self.assertEqual(vd.extract_url_from_text(bili), "https://b23.tv/abc1234")
+        self.assertIsNone(vd.extract_url_from_text(r"C:\videos\demo.mp4"))
+
+        # 验证花字过滤器拦截顶栏时间 14:59、抖音号 54457390939、短英文噪音 LET，但保留真实中文花字
+        dummy = np.zeros((360, 640, 3), dtype=np.uint8)
+        anchors = [(i * 20, float(i * 4.0), dummy) for i in range(4)]
+        fake_items = [
+            ([[20, 8], [80, 8], [80, 22], [20, 22]], "14:59", 0.98),
+            ([[460, 20], [610, 20], [610, 42], [460, 42]], "54457390939", 0.96),
+            ([[300, 120], [360, 120], [360, 150], [300, 150]], "LET", 0.90),
+            ([[180, 140], [450, 140], [450, 185], [180, 185]], "笑死我了大反转", 0.93),
+        ]
+        from unittest import mock as _mock
+        with _mock.patch.object(vd, "_get_rapidocr_engine", return_value=lambda _a: (fake_items, None)):
+            with _mock.patch.object(vd.importlib.util, "find_spec", return_value=object()):
+                tags, _ = vd.extract_visual_tags_from_anchors(anchors, sub_band=(0.82, 0.99), max_frames=4)
+        self.assertEqual([t.text for t in tags], ["笑死我了大反转"])
+
+    def test_v51_bm25_interval_merge_and_no_phonetic_false_positive(self):
+        cues = [
+            vd.SubtitleCue(start=10.0, end=14.0, text="老板说这个海鲜大包子皮薄馅大"),
+            vd.SubtitleCue(start=18.0, end=22.0, text="里面有赤身和虾仁特别鲜"),
+            vd.SubtitleCue(start=120.0, end=126.0, text="这里是一位书法老板在写特价菜生大烤和针帽"),
+        ]
+        hits = vd.search_dual_track_bm25("刺身 大连海鲜包子", cues, window_sec=15.0, stride_sec=7.5, top_k=6)
+        # 10~22s 两个相邻重叠滑窗应合并为单一连续区间，且 120s 书法老板段绝不可被误判为 ≈刺身/≈鲜包
+        self.assertEqual(len(hits), 1, f"应合并重叠滑窗并拒绝假阳性，实际: {hits}")
+        self.assertLessEqual(hits[0]["start"], 11.0)
+        self.assertGreaterEqual(hits[0]["end"], 21.0)
+        self.assertIn("刺身", hits[0]["phonetic_hits"])
+
+    def test_v51_external_asr_api_mock_and_sensevoice_tags(self):
+        wav_p = self.tmp_root / "tiny_voice.wav"
+        t_arr = np.linspace(0.0, 2.0, 32000, dtype=np.float32)
+        _make_wav(wav_p, 0.3 * np.sin(2 * np.pi * 300.0 * t_arr), sr=16000)
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._b = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            def read(self):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        from unittest import mock as _mock
+        sv_payload = {"text": "<|zh|><|HAPPY|><|LAUGHTER|>哈哈这也太离谱了吧！<|APPLAUSE|>绝了！"}
+        with _mock.patch.object(vd.urllib.request, "urlopen", return_value=_FakeResp(sv_payload)):
+            cues, src = vd.try_external_asr_api(
+                wav_p, max_time=2.0, api_url="https://api.siliconflow.cn/v1",
+                api_key="sk-test", api_model="FunAudioLLM/SenseVoiceSmall",
+            )
+        self.assertIn("SenseVoiceSmall", src)
+        joined = " ".join(c.text for c in cues)
+        self.assertIn("[笑声]", joined)
+        self.assertIn("[掌声]", joined)
+        self.assertIn("太离谱", joined)
+
+    def test_v51_compact_json_cli_and_repo_skill_md_portable(self):
+        # 1) 验证仓库内置 SKILL.md 存在且不含本机用户名硬编码
+        repo_skill = SCRIPT_PATH.parent / "skills" / "video-ai-digest" / "SKILL.md"
+        self.assertTrue(repo_skill.is_file())
+        skill_txt = repo_skill.read_text(encoding="utf-8")
+        self.assertNotIn("C:\\Users\\", skill_txt)
+        self.assertIn("--preset chat", skill_txt)
+
+        # 2) 验证 CLI --json stdout 为精简句柄（不含 500 行 items_scores / token_savings 膨胀）
+        w, h, fps = 320, 240, 10
+        vp = self.tmp_root / "compact_cli.mp4"
+        _write_video(vp, [_make_textured_scene(w, h, seed=977)] * 25, fps=fps)
+        out_c = self.tmp_root / "out_compact_cli"
+        cp = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), str(vp), "-o", str(out_c), "--preset", "chat", "--subtitle-mode", "none", "--no-audio", "--json"],
+            capture_output=True, text=True, check=True, encoding="utf-8", errors="ignore",
+        )
+        obj = json.loads(cp.stdout)
+        self.assertEqual(obj["status"], "ok")
+        self.assertEqual(obj["preset"], "chat")
+        self.assertNotIn("items_scores", obj)
+        self.assertNotIn("token_savings", obj)
+        self.assertTrue(Path(obj["manifest_json"]).is_file())
 
 
 if __name__ == "__main__":
